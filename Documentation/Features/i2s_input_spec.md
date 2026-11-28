@@ -92,7 +92,7 @@ All commands are EP0 control transfers on the vendor interface (wIndex = 2), sam
 | `0x02` | `PIN_CONFIG_PIN_IN_USE` | GPIO already used by an output, clock, RX pin or DAC mute |
 | `0x04` | `PIN_CONFIG_OUTPUT_ACTIVE` | (BCK only) rejected because an output slot is I2S |
 
-Reserved GPIOs (always rejected): 12 (UART TX), 23..25 (power/LED), above 28 (RP2040) / 29 (RP2350). The in-use check covers: all output data pins, BCK/LRCLK whenever any output slot is I2S **or I2S is the active input**, the MCK pin when MCK is enabled, the SPDIF RX pin, the I2S RX pin, and DAC hardware-mute pins.
+Reserved GPIOs (always rejected): 23..25 (power/LED), above 28 (RP2040) / 29 (RP2350). GPIO 12 is an ordinary pin (it was reserved for the debug UART TX until that UART was removed; updated 2026-11-15). The in-use check covers: all output data pins, BCK/LRCLK whenever any output slot is I2S **or I2S is the active input**, the MCK pin when MCK is enabled, the SPDIF RX pin, the I2S RX pin, and DAC hardware-mute pins.
 
 ### 3.3 REQ_SET_INPUT_SOURCE (0xE0), updated
 
@@ -323,7 +323,7 @@ Vendor SETs (0xED, 0xF1) are always RAM-live only; nothing hits flash until the 
 
 - `SLOT_DATA_VERSION` is now **17**: `i2s_rx_pin` and `i2s_input_rate` are appended after the V16 crossover block (struct grows 2 bytes). Older slots remain CRC-valid via the per-version size table; V16-and-older slots simply leave the live pin/rate alone on load.
 - The device-global `FlashOutputConfig` stores the rate as **encoding + 1** so that directories written by older firmware (zeros in reserved bytes) read as "unset" instead of 44.1 kHz. Slot storage uses the plain enum because reads are gated on `version >= 17`.
-- Factory reset returns the input source to USB and the I2S pin/rate to defaults (GPIO 4, 48 kHz) per the normal factory-defaults flow.
+- Factory reset returns the I2S pin/rate to defaults (GPIO 4, 48 kHz) per the normal factory-defaults flow, and queues the standard deferred switch to USB, which stops the input and applies the retained USB rate.
 
 ### 6.3 Loading a preset that selects I2S
 

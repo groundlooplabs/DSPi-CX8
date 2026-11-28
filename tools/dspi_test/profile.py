@@ -42,6 +42,7 @@ class PlatformProfile:
     fw_major: int
     fw_minor: int
     fw_patch: int
+    fw_beta: int            # 0 = final release, 1..255 = beta N of this patch
     num_output_channels: int
     num_channels: int
     num_input_channels: int
@@ -52,13 +53,16 @@ class PlatformProfile:
     wire_format_version: int
     bulk_payload_len: int
     default_output_pins: list = field(default_factory=list)
+    build_info: str = ""    # git describe stamp from 0x80; "" on old firmware
 
     @property
     def fw_str(self) -> str:
-        return f"v{self.fw_major}.{self.fw_minor}.{self.fw_patch}"
+        base = f"v{self.fw_major}.{self.fw_minor}.{self.fw_patch}"
+        return base if self.fw_beta == 0 else f"{base}-beta{self.fw_beta}"
 
     def summary(self) -> str:
-        return (f"{self.platform_name} {self.fw_str} | out={self.num_output_channels} "
+        build = f" build={self.build_info}" if self.build_info else ""
+        return (f"{self.platform_name} {self.fw_str}{build} | out={self.num_output_channels} "
                 f"total={self.num_channels} in={self.num_input_channels} "
                 f"spdif={self.num_spdif} pins={self.num_pin_outputs} "
                 f"bands≤{self.band_ceiling}/{self.max_bands} wire=v{self.wire_format_version} "
@@ -91,12 +95,26 @@ def _probe_channel_ceiling(dev: DspiDevice, hi: int = 16) -> int:
 
 
 def build_profile(dev: DspiDevice) -> PlatformProfile:
-    plat = dev.get(OP.GET_PLATFORM, 4)
+    plat = dev.get(OP.GET_PLATFORM, 7)
     platform_id = plat[0]
     fw_major = plat[1]
-    fw_minor = (plat[2] >> 4) & 0x0F
-    fw_patch = plat[2] & 0x0F
+    if len(plat) >= 6:
+        fw_minor = plat[4]
+        fw_patch = plat[5]
+    else:
+        # Pre-widening firmware: nibble-packed byte 2, each field caps at 15.
+        fw_minor = (plat[2] >> 4) & 0x0F
+        fw_patch = plat[2] & 0x0F
+    # Firmware without byte 6 predates the ordinal, and all of it was final.
+    fw_beta = plat[6] if len(plat) >= 7 else 0
     num_output_channels = plat[3]
+
+    # Build provenance stamp (0x80); optional, old firmware STALLs.
+    try:
+        bi = dev.get(OP.GET_BUILD_INFO, 64)
+        build_info = bi[:48].split(b"\0")[0].decode("ascii", "replace")
+    except Stall:
+        build_info = ""
 
     # Bulk header (first 16 bytes is the WireHeader).
     hdr = dev.get(OP.GET_ALL_PARAMS, 16)
@@ -119,7 +137,7 @@ def build_profile(dev: DspiDevice) -> PlatformProfile:
     return PlatformProfile(
         platform_id=platform_id,
         platform_name=PLATFORM_NAMES.get(platform_id, f"id{platform_id}"),
-        fw_major=fw_major, fw_minor=fw_minor, fw_patch=fw_patch,
+        fw_major=fw_major, fw_minor=fw_minor, fw_patch=fw_patch, fw_beta=fw_beta,
         num_output_channels=num_output_channels,
         num_channels=num_channels,
         num_input_channels=num_input_channels,
@@ -130,4 +148,5 @@ def build_profile(dev: DspiDevice) -> PlatformProfile:
         wire_format_version=fmt_ver,
         bulk_payload_len=payload_len,
         default_output_pins=DEFAULT_OUTPUT_PINS.get(platform_id, []),
+        build_info=build_info,
     )

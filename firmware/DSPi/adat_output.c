@@ -5,11 +5,9 @@
 //   [1][10x0][1][u3..u0]  then 8 x ( 6 x [1][nibble] ), nibbles MSB-first,
 // NRZI on the wire (1 = level transition).  NRZI is encoded on the CPU so
 // the PIO is a single out-pins instruction at 1 cycle/bit: PIO clock =
-// 256*Fs, making the ADAT clkdiv IDENTICAL to the S/PDIF TX divider.  The
-// SPDIF-input clock servo therefore rate-locks ADAT by writing it the same
-// divider it writes the slots (see spdif_input.c); in USB/I2S modes both run
-// the same nominal divider.  Either way ADAT can never drift against the
-// output slots.
+// 256*Fs.  ADAT runs the nominal 256*Fs divider at all times; the soft VCXO
+// (soft_vcxo.c) trims sys_clk itself to track the input, so ADAT can never
+// drift against the output slots.
 //
 // Encoding is LUT-driven: each PCM byte stuffs to a fixed 10-bit token
 // [1][hi nibble][1][lo nibble], and NRZI is linear (the entry-level-1 line
@@ -19,19 +17,13 @@
 // S24 in place in buf_out (see output_s24.h); the pipeline's single
 // float->S24 pass feeds both the S/PDIF slots and this encoder.
 //
-// Buffering: a single 896-frame ring (28 KB BSS) drained by a free-running
-// DMA data channel; a chained control channel rewrites the read address at
-// the ring end (no IRQ, no power-of-2 size).  Frames are pushed after the
-// slot gives, so the ring lead equals the slot-0 consumer fill plus a fixed
-// ADAT_ALIGN_LEAD_FRAMES cushion.  The blocking give caps the fill at
-// 16 x 48 samples, which bounds the lead below the ring size; overwrite is
-// structurally impossible while the DMA runs.
-//
-// Underruns: silence frames are inserted slaved 1:1 to slot 0's DMA
-// starvation counter, so ADAT shifts by exactly the amount the slots shift
-// and the constant ADAT-to-slot offset survives host underruns.  While the
-// host stream is stopped (starvation counting disabled) the cushion is
-// simply kept topped up with silence.
+// Buffering: a single ring drained by a free-running DMA data channel; a
+// chained control channel rewrites the read address at the ring end (no IRQ,
+// no power-of-2 size).  Frames are pushed after the slot ring writes, and the
+// lead is held at exactly ADAT_ALIGN_LEAD_FRAMES + slot 0's ring fill + the
+// silence ADAT has written ahead of the slot timeline (adat_excess_frames).
+// Slot skips are mirrored synchronously from the ring admission; see
+// current_architecture.md "ADAT Bulk Output" for the accounting.
 // ----------------------------------------------------------------------------
 
 #include "adat_output.h"
@@ -44,12 +36,12 @@
 #include "hardware/pio.h"
 #include "hardware/dma.h"
 #include "hardware/clocks.h"
+#include "hardware/sync.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "usb_audio.h"
-#include "spdif_input.h"
-#include "i2s_input.h"
-#include "adat_input.h"
+#include "audio_pipeline.h"
+#include "audio_clock_div.h"
 #include "notify.h"
 
 #define ADAT_PIO                pio1   // PDM owns SM 0 on this block
@@ -57,9 +49,19 @@
 #define ADAT_DMA_DATA_CH        13     // 13/14 are unused in every config:
 #define ADAT_DMA_CTRL_CH        14     // outputs 0-3, PDM 4, input 5-12
 #define ADAT_FRAME_WORDS        8      // 256 bits
-#define ADAT_RING_FRAMES        896    // 28 KB; > cushion + blocking-give cap (96 + 768)
+#define ADAT_RING_FRAMES        576    // 18 KB; must exceed cushion + slot ring fill cap
 #define ADAT_ALIGN_LEAD_FRAMES  96     // constant ADAT-vs-slot lead; underrun cushion
 #define ADAT_SYNC_HEADER        0x8010u // [1][10x0][1][0000]; user bits always 0
+// Largest lead the slot admission cap can produce; any larger value means
+// the slot accounting is broken and must not be written into the ring.
+#define ADAT_MAX_LEAD_FRAMES    (ADAT_ALIGN_LEAD_FRAMES + \
+                                 PICO_AUDIO_SPDIF_RING_FRAMES - PICO_AUDIO_SPDIF_ERASE_AHEAD)
+
+_Static_assert(ADAT_RING_FRAMES > ADAT_MAX_LEAD_FRAMES,
+               "ADAT ring must hold the cushion plus a full slot ring");
+_Static_assert(PICO_AUDIO_I2S_RING_FRAMES - PICO_AUDIO_I2S_ERASE_AHEAD <=
+               PICO_AUDIO_SPDIF_RING_FRAMES - PICO_AUDIO_SPDIF_ERASE_AHEAD,
+               "ADAT lead bound assumes the I2S slot fill cap is no larger");
 
 // The wire data is pre-NRZI-encoded line levels, so the program is a bare
 // 1 cycle/bit shifter (same as the PDM program): out pins, 1.
@@ -89,22 +91,19 @@ static uint8_t  adat_hw_pin = 0xFF;       // GPIO currently routed to the PIO
 static uint     adat_pio_offset;
 static uint32_t adat_cur_freq = 48000;
 static bool     adat_rate_ok = true;
-static bool     adat_stream_active_mode;  // starvation counting is live
-static uint32_t adat_slot0_starv_seen;
+// Silence written ahead of the slot timeline while slot 0 ran dry, not yet
+// matched by the slot skip that re-anchors it.
+static uint32_t adat_excess_frames;
 static bool     adat_need_local_resync;
 
 static volatile uint8_t adat_cfg_enabled;
 static volatile uint8_t adat_cfg_pin = PICO_ADAT_PIN;
 volatile bool adat_output_config_dirty;
 
-// Servo-supplied divider (0 = none); same 16.8 value the SPDIF TX SMs run.
-static volatile uint32_t adat_servo_div;
-
 static uint16_t adat_resync_count;
 static uint16_t adat_slip_count;
 static uint32_t adat_last_notified_state = 0xFFFFFFFF;
 
-extern uint8_t output_types[];  // usb_audio.c; slot 0 type selects starvation source
 
 // ---------------------------------------------------------------------------
 // Frame construction
@@ -168,8 +167,16 @@ static inline uint32_t adat_lead_frames(void) {
     return (adat_wr_frame + ADAT_RING_FRAMES - adat_rd_frame()) % ADAT_RING_FRAMES;
 }
 
+// Silence frames carry an even number of ones, so they leave the line level
+// unchanged and an all-silence ring replays seamlessly.
+DSP_TIME_CRITICAL
 static void adat_write_silence(uint32_t frames) {
     uint32_t wf = adat_wr_frame;
+    if (frames > ADAT_RING_FRAMES) {
+        // Only the last ring's worth can survive; skip straight to it.
+        wf = (wf + (frames - ADAT_RING_FRAMES)) % ADAT_RING_FRAMES;
+        frames = ADAT_RING_FRAMES;
+    }
     uint32_t lvl = adat_line_level;
     for (uint32_t i = 0; i < frames; i++) {
         memcpy(&adat_ring[wf * ADAT_FRAME_WORDS], adat_silence_nrzi[lvl],
@@ -185,21 +192,16 @@ static void adat_write_silence(uint32_t frames) {
 // Hardware bring-up / teardown
 // ---------------------------------------------------------------------------
 
-// Nominal 16.8 clkdiv for PIO clock = 256*Fs: the SAME formula and value as
-// the S/PDIF TX library, so ADAT consumes at the identical rate in every
-// mode.  Computed at resync (adat_update_divider must stay flash-free for
-// the servo path).
+// Nominal 16.8 clkdiv for PIO clock = 256*Fs: the shared base the S/PDIF TX
+// library also runs (audio_clock_div.h), so ADAT consumes at the identical
+// rate.  Computed at resync; adat_update_divider must stay flash-free.
 static uint32_t adat_nom_div;
 
 DSP_TIME_CRITICAL
 static void adat_update_divider(void) {
-    // While the SPDIF-input clock servo is trimming the slot dividers it
-    // supplies the servoed value; sanity-bounded against nominal so a stale
-    // value from a previous rate can never be applied.
+    // Apply the nominal divider; pio_sm_init resets it, so this re-writes it
+    // at every resync.
     uint32_t div = adat_nom_div;
-    uint32_t servo = adat_servo_div;
-    if (servo && servo > div - div / 128 && servo < div + div / 128)
-        div = servo;
     pio_sm_set_clkdiv_int_frac(ADAT_PIO, ADAT_SM,
                                (uint16_t)(div >> 8), (uint8_t)(div & 0xFF));
 }
@@ -277,12 +279,6 @@ static void adat_arm_dma(void) {
                           adat_ring, ADAT_RING_FRAMES * ADAT_FRAME_WORDS, true);
 }
 
-static inline uint32_t adat_slot0_starvations(void) {
-    return (output_types[0] == OUTPUT_TYPE_I2S)
-        ? audio_i2s_get_dma_starvations_instance(0)
-        : audio_spdif_get_dma_starvations_instance(0);
-}
-
 static void adat_notify_if_changed(void) {
     // Whole tuple, so enable/pin changes made while rate-suspended (active
     // unchanged) still produce an event.
@@ -354,21 +350,20 @@ void adat_output_get_status(AdatStatus *out) {
 void adat_output_on_rate_change(uint32_t freq) {
     adat_cur_freq = freq;
     adat_rate_ok = (freq <= 48000);
-    adat_servo_div = 0;   // stale for the new rate; servo re-pushes if locked
     // Caller (perform_rate_change) holds the mute; the following
     // complete_pipeline_reset() restarts the stream via resync if valid.
     if (!adat_rate_ok && adat_running) adat_stop_hw();
 }
 
-// Called from the RAM-pinned SPDIF-input clock servo; keep it RAM-resident.
-DSP_TIME_CRITICAL
-void adat_output_servo_divider(uint32_t div_16_8) {
-    adat_servo_div = div_16_8;
-    if (adat_running && div_16_8) adat_update_divider();
-}
-
 void adat_output_stream_stop(void) {
     adat_stop_hw();
+}
+
+void adat_output_release_moving_pin(void) {
+    if (adat_hw_pin == 0xFF) return;
+    if (adat_cfg_enabled && adat_hw_pin == adat_cfg_pin) return;
+    adat_stop_hw();
+    adat_release_pin();
 }
 
 void adat_output_resync(void) {
@@ -394,43 +389,68 @@ void adat_output_resync(void) {
         pio_gpio_init(ADAT_PIO, adat_hw_pin);
         pio_sm_set_consecutive_pindirs(ADAT_PIO, ADAT_SM, adat_hw_pin, 1, true);
     }
-    // Pick up the active input servo's current divider (0 when no servo is
-    // locked; at most one of the two can be nonzero since input sources are
-    // exclusive); adat_update_divider() sanity-bounds it against nominal.
     {
-        uint32_t sys = clock_get_hz(clk_sys);
-        adat_nom_div = sys / adat_cur_freq + (sys % adat_cur_freq != 0);
+        adat_nom_div = audio_base_divider_16_8(adat_cur_freq);
     }
-    adat_servo_div = spdif_input_current_tx_divider();
-    if (adat_servo_div == 0) adat_servo_div = i2s_slave_current_tx_divider();
-    if (adat_servo_div == 0) adat_servo_div = adat_input_current_tx_divider();
     adat_sm_configure();
 
-    // Line starts low: force the pin and seed the NRZI encoder to match.
+    // Line starts low: force the pin and fill the whole ring with silence at
+    // that level, so the anchor below only has to place the write pointer.
     pio_sm_exec(ADAT_PIO, ADAT_SM, pio_encode_set(pio_pins, 0));
     adat_line_level = 0;
-
-    // Alignment cushion: the constant ADAT-vs-slot lead, re-established at
-    // every synchronized output restart.
     adat_wr_frame = 0;
-    adat_write_silence(ADAT_ALIGN_LEAD_FRAMES);
+    adat_write_silence(ADAT_RING_FRAMES);
 
-    adat_slot0_starv_seen = adat_slot0_starvations();
+    // Anchor against slot 0 as it stands at the SM start, within one frame
+    // (ADAT is on another PIO block and cannot join the synchronized start).
+    uint32_t save = save_and_disable_interrupts();
+    int32_t lead = (int32_t)ADAT_ALIGN_LEAD_FRAMES + output_ring_fill_signed(0);
+    adat_excess_frames = 0;
+    if (lead < (int32_t)ADAT_ALIGN_LEAD_FRAMES) {
+        adat_excess_frames = (uint32_t)((int32_t)ADAT_ALIGN_LEAD_FRAMES - lead);
+        lead = ADAT_ALIGN_LEAD_FRAMES;
+    } else if (lead > (int32_t)ADAT_MAX_LEAD_FRAMES) {
+        // Slot 0 reports more fill than admission allows: never index past
+        // the ring on a broken reading; count it so the bench can see it.
+        lead = ADAT_MAX_LEAD_FRAMES;
+        adat_slip_count++;
+    }
+    adat_wr_frame = (uint32_t)lead;
     adat_arm_dma();
     pio_sm_set_enabled(ADAT_PIO, ADAT_SM, true);
+    restore_interrupts(save);
     adat_running = true;
     adat_resync_count++;
     adat_notify_if_changed();
 }
 
-void adat_output_set_stream_active(bool active) {
-    if (active && !adat_stream_active_mode)
-        adat_slot0_starv_seen = adat_slot0_starvations();  // re-baseline
-    adat_stream_active_mode = active;
+DSP_TIME_CRITICAL
+void adat_output_keepalive(void) {
+    if (!adat_running) return;
+    // Exact from slot 0's counters even after the reader overtook the writer,
+    // where the ring position alone is ambiguous.
+    int32_t lead = (int32_t)ADAT_ALIGN_LEAD_FRAMES + output_ring_fill_signed(0)
+                 + (int32_t)adat_excess_frames;
+    if (lead >= (int32_t)ADAT_ALIGN_LEAD_FRAMES) return;
+    uint32_t n = (uint32_t)((int32_t)ADAT_ALIGN_LEAD_FRAMES - lead);
+    adat_write_silence(n);
+    adat_excess_frames += n;
 }
 
-void adat_output_rebaseline_starvations(void) {
-    adat_slot0_starv_seen = adat_slot0_starvations();
+DSP_TIME_CRITICAL
+void adat_output_on_slot_skip(uint32_t frames) {
+    if (!adat_running) return;
+    // Post-skip lead, exact from slot 0's counters. Excess above the skip is
+    // unreachable (excess only accrues while slot 0 is dry, and the skip that
+    // ends a dry spell covers its whole deficit); a lead the ring cannot hold
+    // means broken slot accounting. Re-anchor rather than lap the reader.
+    int32_t lead = (int32_t)ADAT_ALIGN_LEAD_FRAMES + output_ring_fill_signed(0);
+    if (adat_excess_frames > frames || lead > (int32_t)ADAT_MAX_LEAD_FRAMES) {
+        adat_need_local_resync = true;
+        return;
+    }
+    adat_write_silence(frames - adat_excess_frames);
+    adat_excess_frames = 0;
 }
 
 void adat_output_task(void) {
@@ -439,33 +459,7 @@ void adat_output_task(void) {
         adat_output_resync();
         return;
     }
-    if (!adat_running) return;
-
-    if (adat_stream_active_mode) {
-        // Slaved insertion: mirror slot 0's silence fallbacks 1:1 so the
-        // ADAT-to-slot offset survives underruns exactly.
-        uint32_t starv = adat_slot0_starvations();
-        uint32_t pending = starv - adat_slot0_starv_seen;
-        if (pending > 256) {
-            // Impossible as a real backlog: the counter was reset (stream
-            // (re)start, stats reset).  Re-baseline without inserting.
-            adat_slot0_starv_seen = starv;
-        } else if (pending) {
-            if (pending > 8) pending = 8;   // bound per pass; catch up next call
-            adat_write_silence(pending * PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT);
-            adat_slot0_starv_seen += pending;
-        }
-    } else {
-        // Host stream stopped: no gives, no starvation counting.  Keep the
-        // cushion topped up; alignment re-canonicalizes at the next resync.
-        uint32_t lead = adat_lead_frames();
-        if (lead < ADAT_ALIGN_LEAD_FRAMES)
-            adat_write_silence(ADAT_ALIGN_LEAD_FRAMES - lead);
-    }
-
-    // The DMA passing the write pointer means the cushion is gone (stalled
-    // main loop or dead DMA); restart cleanly instead of playing the ring.
-    if (adat_lead_frames() == 0) adat_need_local_resync = true;
+    adat_output_keepalive();
 }
 
 DSP_TIME_CRITICAL

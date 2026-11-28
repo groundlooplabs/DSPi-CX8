@@ -81,7 +81,11 @@
  * spdif_rx_pin to 11), the runtime pin-conflict check in
  * dac_hw_mute_set_config() rejects with PIN_CONFIG_PIN_IN_USE and the
  * user picks another. */
+#ifdef DSPI_PLATFORM_PINS
+#include "platform_pins.h"      // supplies DAC_HW_MUTE_DEFAULT_PIN
+#else
 #define DAC_HW_MUTE_DEFAULT_PIN  11u
+#endif
 
 /* Reasonable defaults for the most common DAC chip (PCM5102A on
  * AliExpress / Adafruit breakouts) — active-low XSMT with a soft
@@ -155,8 +159,8 @@ void dac_hw_mute_init(const DacHwMuteConfig *cfg);
  *   - active_low ∈ {0,1}
  *   - each non-NONE pin is in the platform's valid GPIO range
  *   - no non-NONE pin collides with output_pins[], i2s_bck_pin (or
- *     its +1 LRCLK partner), i2s_mck_pin (if MCK enabled), or
- *     spdif_rx_pin
+ *     its +1 LRCLK partner), i2s_mck_pin (if MCK enabled),
+ *     spdif_rx_pin, or an enabled ADAT output/input pin (RP2350)
  *   - no duplicate pins within the config itself
  *   - hold_ms ∈ [DAC_HW_MUTE_HOLD_MS_MIN, _MAX]
  *   - release_ms ∈ [DAC_HW_MUTE_RELEASE_MS_MIN, _MAX]
@@ -184,7 +188,7 @@ uint8_t dac_hw_mute_set_config(const DacHwMuteConfig *cfg);
  *   - active_low ∈ {0,1}
  *   - pin is either DAC_HW_MUTE_PIN_NONE or in the platform's valid GPIO range
  *   - pin does not collide with output_pins[], i2s_bck_pin (or +1 LRCLK),
- *     i2s_mck_pin (if enabled), or spdif_rx_pin
+ *     i2s_mck_pin (if enabled), spdif_rx_pin, or an enabled ADAT pin
  *   - hold_ms ∈ [DAC_HW_MUTE_HOLD_MS_MIN, _MAX]
  *   - release_ms ∈ [DAC_HW_MUTE_RELEASE_MS_MIN, _MAX]
  */
@@ -253,7 +257,7 @@ bool dac_hw_mute_is_asserted(void);
  * pipeline keeps draining the USB ring and feeding the SPDIF/I²S
  * DMA throughout the pulse, and only the DAC's analog output
  * actually mutes.  A synchronous busy-wait here would starve the
- * producer pool (~48 ms depth at 48 kHz) and the unmuted outputs
+ * output rings (8 ms of fill at 48 kHz) and the unmuted outputs
  * would underrun audibly even though the firmware never asked them
  * to silence.
  *

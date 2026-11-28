@@ -1,7 +1,7 @@
 # Notification Protocol v2 Specification
 
 *Status: implemented*
-*Last updated: 2026-07-05*
+*Last updated: 2026-09-15*
 
 ## 1. Motivation
 
@@ -33,7 +33,8 @@ The current EP 0x83 descriptor uses `NOTIFY_EP_MAX_PKT = 8`. That is too small f
 
 Constraints we preserve:
 - **Keep the EP as BULK IN**, not interrupt — the existing comment in `usb_descriptors.h` documents a real RP2xxx DCD crash when an interrupt IN endpoint polls continuously alongside rapid EP0 SETUPs. Do not switch back to interrupt.
-- **Keep the "always-armed" invariant.** The endpoint must never NAK (the same DCD bug is the reason). When the ring is empty, arm with a 1-byte `NOTIFY_EVT_IDLE` packet, same as today. The host sees short packets when idle, full packets when events arrive.
+- **Pace the idle keep-alive.** A queued event is armed immediately. When the ring is empty, the device arms a 1-byte `NOTIFY_EVT_IDLE` packet only after 100 ms without any packet (`NOTIFY_IDLE_KEEPALIVE_US`), and otherwise leaves the endpoint unarmed, so the host's read waits (NAK) until there is something to send. The keep-alive exists because macOS has been seen to drop the first bulk packet after a long idle gap; 100 ms keeps the pipe active and sits well inside the host's 500 ms read timeout. The host sees short packets at most every 100 ms when idle, full packets when events arrive.
+  - *Superseded rule:* the endpoint was previously kept armed at all times (never NAK), re-arming an idle packet the moment the last one completed. Because bulk IN is serviced as fast as the host asks, that made the Console re-read the pipe thousands of times a second at 10-20% of a core. The DCD crash cited for never-NAK was recorded with an interrupt endpoint's fixed-interval polling, which the bulk endpoint already avoids; the relaxed rule should be stress-tested under heavy EP0 traffic before release.
 
 This is a descriptor change. Implications:
 - Bump `bcdDevice` so Windows re-reads the descriptor instead of using its cached version.
@@ -58,9 +59,11 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 
 ### 3.3 Event IDs
 
+*Last updated: 2026-11-15 (rows for 0x08-0x0B, 0x0F and 0x10 added from `notify.h` / `notify.c`).*
+
 | ID   | Name                          | Class        | Description |
 |------|-------------------------------|--------------|-------------|
-| 0x00 | `NOTIFY_EVT_IDLE`             | Idle         | Keep-alive. Host discards. Exists only to keep EP armed. |
+| 0x00 | `NOTIFY_EVT_IDLE`             | Idle         | Keep-alive. Host discards. Sent after 100 ms without a packet, only to keep the pipe active. |
 | 0x01 | `NOTIFY_EVT_MASTER_VOLUME`    | v1 legacy    | Payload: `float db` (4 bytes). Emitted **in addition to** v2 for hosts that only speak v1. |
 | 0x02 | `NOTIFY_EVT_PARAM_CHANGED`    | Coalesceable | See §3.4. The primary v2 event. |
 | 0x03 | `NOTIFY_EVT_BULK_INVALIDATED` | Discrete     | See §3.5. Host should `REQ_GET_ALL_PARAMS`. |
@@ -68,14 +71,25 @@ Bytes 4..N are event-specific. Host MUST size its read by `actual_length`, not b
 | 0x05 | `NOTIFY_EVT_INPUT_FORMAT`     | Discrete     | Active USB/pipeline input channel count changed. Payload: `uint8_t channels` (byte 4). |
 | 0x06 | reserved (coalesceable)      |              | Reserved for batched `PARAM_CHANGED` (see §10.5). |
 | 0x07 | `NOTIFY_EVT_SIGGEN_STATE`     | Discrete     | Test-signal generator start/stop/completion. See §3.8. |
-| 0x08..0x7F | reserved (coalesceable) |              | |
+| 0x08 | `NOTIFY_EVT_ADAT_STATE`       | Discrete     | RP2350 ADAT output started or stopped. 8-byte packet `[ver=2, 0x08, 0, seq, enabled, active, pin, 0]`. See `adat_output_spec.md`. |
+| 0x09 | `NOTIFY_EVT_I2S_SLAVE_STATE`  | Discrete     | I2S slave lock state changed. 9-byte packet `[ver=2, 0x09, 0, seq, state, rate (uint32 LE)]`. See `i2s_slave_input_spec.md`. |
+| 0x0A | `NOTIFY_EVT_CS_IR_LEARN`      | Discrete     | IR learn finished. 12-byte packet `[ver=2, 0x0A, 0, seq, state, protocol, 0, 0, code (uint32 LE)]`; state 2 = done, 3 = timeout. See `control_surfaces_spec.md`. |
+| 0x0B | `NOTIFY_EVT_ADAT_INPUT_STATE` | Discrete     | RP2350 ADAT input lock state changed. 10-byte packet `[ver=2, 0x0B, 0, seq, state, rate (uint32 LE), clock_mode]`. See `adat_input_spec.md`. |
+| 0x0C | `NOTIFY_EVT_CS_AUX`           | Discrete     | Aux output state or level changed. 9-byte packet `[ver=2, 0x0C, flags=0, seq, slot (0-15), state (0/1), level_q8 (uint16 LE, 8.8 percent), src]`. `slot` is the Control Surfaces binding slot holding the aux component; `level_q8` reads 0 on a `CS_TYPE_AUX_OUT` slot. Pushed on every `REQ_SET_CS_AUX_STATE` (0x04) and `REQ_SET_CS_AUX_LEVEL` (0x06) that changes a value, whatever the origin. `src` identifies it: `GPIO` for a bound control, `HOST_SET` for USB, `UART` / `I2C` for those transports. See `control_surfaces_aux_spec.md`. |
+| 0x0D | `NOTIFY_EVT_RTA_CONFIG`       | Discrete     | The spectrum analyser applied a configuration. See §3.9. |
+| 0x0E | reserved                      |              | Held for the AC-3/DTS work; not emitted by this firmware. |
+| 0x0F | `NOTIFY_EVT_INPUT_SOURCE_NAME`| Discrete     | An input source name was stored. 40-byte packet `[ver=2, 0x0F, 0, seq, source_id, src, 0, 0, name (32 bytes)]`; name all zero when cleared. See `input_source_names_spec.md`. |
+| 0x10 | `NOTIFY_EVT_DEVICE_NAME`      | Discrete     | The board name was stored. 40-byte packet `[ver=2, 0x10, 0, seq, 0, src, 0, 0, name (32 bytes)]`. See `device_name_spec.md`. |
+| 0x11..0x7F | reserved (coalesceable) |              | |
 | 0x80..0xFF | reserved (discrete)     |              | |
 
 > **Note on discrete IDs below 0x80.** The original design reserved `0x80..0xFF`
 > for discrete events, but the discrete `INPUT_FORMAT` (0x05) and `SIGGEN_STATE`
 > (0x07) events were assigned low IDs in practice. Hosts must classify by event ID,
 > not by range. `NOTIFY_EVT_ERROR` (formerly penciled in at 0x05) was never wired
-> up.
+> up. The same applies to 0x08..0x0B (`ADAT_STATE`, `I2S_SLAVE_STATE`,
+> `CS_IR_LEARN`, `ADAT_INPUT_STATE`), `CS_AUX` (0x0C) and `RTA_CONFIG` (0x0D),
+> all discrete and all declared in `notify.h`.
 
 ### 3.4 PARAM_CHANGED Layout
 
@@ -193,6 +207,58 @@ from the audio render path. The generator's run state is transient (never
 persisted); hosts should not infer generator state across a reconnect without
 re-reading `REQ_SIGGEN_GET_STATUS`.
 
+### 3.9 RTA_CONFIG Layout (event 0x0D)
+
+The spectrum analyser (see `spectrum_analyser_spec.md`) has one configuration
+shared by every host. A host that pushes `REQ_RTA_SET_CONFIG` (0x08) stages it,
+and the main loop applies it on the next `rta_service()` pass. This event is
+pushed at that moment, once per applied configuration, whether or not the new
+configuration differs from the old one. Fixed 17-byte packet:
+
+```
+byte 0      0x02                 version
+byte 1      0x0D                 NOTIFY_EVT_RTA_CONFIG
+byte 2      0x00                 flags
+byte 3      seq
+bytes 4-15  RtaConfig            the 12-byte configuration as applied
+byte 16     src                  ParamSource of the SET that staged it (§3.7)
+```
+
+The `RtaConfig` bytes are exactly what `REQ_RTA_GET_CONFIG` (0x09) returns
+after the apply: `avg_ms` and `peak_decay_db_s` are the clamped values,
+`channel_mask` has been masked to the tap's channel count, and the reserved
+bytes are zero. A host therefore never needs to read the configuration back
+after receiving this event.
+
+`src` is the dispatch source of the SET that staged the configuration, so it
+is `HOST_SET` for USB and `UART` or `I2C` for the external control interfaces.
+The analyser does not emit this event for anything that is not a staged SET.
+A preset load, factory reset, sample-rate change or input-source switch
+restarts the frame (analyser spec §3.5) but leaves the configuration alone, and
+auto-off, auto-start and `REQ_RTA_CONTROL` (0x0E) never touch it.
+
+**Why it exists.** Several hosts can watch one device at once (the USB host,
+DSPi Link clients through a hub, a UART or I2C bridge). Each one used to read
+the configuration back every 500 ms and re-push its own whenever the readback
+differed, so two hosts watching different channels overwrote each other
+indefinitely and every overwrite discarded the frame in flight. With this
+event a host learns at once that another host changed the configuration, and
+from `src` (on USB) or the hub's session attribution (over DSPi Link) whether
+the change was its own echo. The host-side rules for following another host's
+configuration are in the analyser spec, section 7. A host must keep working
+when this event never arrives (older firmware), by falling back to the
+`REQ_RTA_GET_CONFIG` readback.
+
+**Attribution over DSPi Link.** A hub treats a packet whose `src` is
+`HOST_SET` or `BULK_SET` as host-sourced and attributes it to the session whose
+write it answers, exactly as for `PARAM_CHANGED`. The source byte for this
+event sits at offset 16.
+
+**Capability.** No caps flag announces the event. It is part of the firmware
+release that introduces it, and Console and firmware ship as a matched pair.
+A host may stop polling `REQ_RTA_GET_CONFIG` once it has received one
+`RTA_CONFIG` event on the current connection.
+
 ## 4. Firmware Architecture
 
 ### 4.1 The `param_write()` Helper
@@ -269,7 +335,7 @@ static volatile uint32_t notify_overflow_count;
 3. Otherwise, append at `head`. The push **never fails**: if advancing `head` would collide with an active consumer's tail, that consumer's oldest entry is force-dropped first (its tail is force-advanced, counted in `notify_consumer_drops[c]`) and the push proceeds. Each pushed v2 entry is stamped `seq = ++notify_seq` here; the v1 legacy master-volume entry carries no seq and does not consume one (§4.7). The old "ring full -> drop, except BULK_INVALIDATED displaces the oldest" path is gone; force-advance guarantees delivery for every event type.
 
 **Drain rule (per consumer; USB runs from `usb_notify_tick` / `xfer_cb`, UART from `uart_ctrl_poll`):**
-1. If the consumer has no entry pending, arm with the 1-byte `NOTIFY_EVT_IDLE` packet (USB, to preserve the always-armed invariant, §3.1) or send nothing (UART).
+1. If the consumer has no entry pending, send nothing, except that USB arms the 1-byte `NOTIFY_EVT_IDLE` packet once 100 ms have passed without a packet (the paced keep-alive, §3.1).
 2. `notify_peek_next_for(consumer, ...)` formats the consumer's next entry into a buffer using the entry's stored `seq`; it does **not** allocate a seq and does **not** advance the tail. It skips entries not meant for this consumer (the v1 master-volume entry is USB-only).
 3. Hand the packet to the transport (USB: claim EP then `usbd_edpt_xfer`; UART: frame it as a `0x40` frame). On successful hand-off, `notify_commit_pop_for(consumer)` advances that consumer's tail.
 4. USB re-arms on `xfer_cb` (idle or next entry).
@@ -521,6 +587,15 @@ Total: 16 bytes.
 02 03 00 5E  03 00 00 00
 ```
 Two packets, 8 bytes each: `PRESET_LOADED(3)` then `BULK_INVALIDATED(source=PRESET)`.
+
+**Analyser configured by the USB host (input tap, channels 0 and 1, 1024-point FFT, 300 ms averaging, 20 dB/s peak decay):**
+```
+02 0D 00 61  03 00 03 00  0A 00 2C 01  14 00 00 00  01
+^vr ^ev ^fl ^seq
+            ^RtaConfig: ver=3 tap=0 mask=0x0003 order=10 rsv avg=300 decay=20 flags=0 rsv
+                                                           ^src=HOST_SET
+```
+Total: 17 bytes.
 
 **EQ band change (ch=2, band=5, type=PK, 1kHz, Q=1.0, +3 dB):**
 ```

@@ -1,15 +1,17 @@
 # Control Surfaces (User-Wired Physical Controls and Indicators)
 
-*Firmware capability format version: 7*
+*Firmware capability format version: 22*
 *Config (flash) version: 2; IR config version: 2*
-*Directory version: 17*
+*Directory version: 22*
 
 This document is the complete, self-contained specification for the DSPi
 Control Surfaces feature: user-wired push buttons, toggle switches,
 potentiometers, quadrature rotary encoders, indicator LEDs, PWM-dimmed
 LEDs, and an IR remote receiver on spare GPIOs, configured over vendor
 commands `0x84`-`0x87`, `0x8B`/`0x8C` (per-slot names), `0x8D`-`0x8F`
-(IR remote commands and learn), and `0x9D`/`0x9E` (save / revert). It is
+(IR remote commands and learn), and `0x9D`/`0x9E` (save / revert). The caps v9
+target-group and macro commands `0x20`-`0x26` are specified in the companion
+document `control_surfaces_groups_macros_spec.md`. It is
 written for a host-app developer (e.g. DSPi Console) or an LLM adding Control
 Surfaces support to an app, or extending the firmware feature itself. No DSPi
 source is required to implement a host client.
@@ -18,7 +20,7 @@ Format v2 supersedes the v1 (16-byte binding, 8 slots, 9 nouns) format
 described by earlier revisions of this document; see section 11 for the
 compatibility story.
 
-Caps v3 adds two things on top of v2 (section 11.5):
+Caps v3 adds two things on top of v2 (section 11.6):
 
 - **The IR remote component** (`CS_TYPE_IR`): one binding slot holds a
   demodulating IR receiver on one GPIO, and up to 8 learned remote-button
@@ -31,7 +33,7 @@ Caps v3 adds two things on top of v2 (section 11.5):
   flash write and `REQ_CS_REVERT` reloads the stored one. Section 3.5.
 
 Caps v4 adds 14 nouns and one unit on top of v3, with no structure or
-stored-config changes (section 11.4): the stereo upmixer (35-40, RP2350
+stored-config changes (section 11.5): the stereo upmixer (35-40, RP2350
 only), psychoacoustic bass (41-46), per-output delay (47, using the new
 `CS_UNIT_MS`), and a preset-reload trigger (48).
 
@@ -41,6 +43,60 @@ format v2, `CsStatusPacket` 41 bytes); hosts must size the list from
 
 Caps v7 appends the two remaining loudness parameters as nouns 49-50
 (reference SPL and intensity), with no structure or stored-config changes.
+
+Caps v8 adds indicator condition timing: `CsBinding` gains `on_delay` and
+`off_delay` (uint16, 0.1 s units, carved from the former `reserved2[6]`;
+struct still 24 bytes), legal only on LED types with `IND_EQUALS`/`IND_ABOVE`
+(sections 2.2 and 6.5). It also appends noun 51, `INPUT_LEVEL_MAX` (read-only
+dB, the loudest channel of the active input), for signal-presence sensing
+such as amplifier trigger outputs. Pre-v8 configs carry zeros in the new
+fields, which means no delay; nothing else changes.
+
+Caps v9 adds target groups (8 named channel sets a binding addresses as a unit
+via `CS_FLAG_GROUP`) and macros (8 sequences of up to 8 steps, fired through
+the appended noun 52, `CS_NOUN_MACRO`), commands `0x20`-`0x26`, and directory
+V18. `CsBinding`, `IrCommand` and `CsStatusPacket` are byte-identical to v8;
+the caps header's three bytes after `max_ir_commands` become
+`max_groups`/`max_macros`/`max_macro_steps`. The authority for all of it,
+including every new struct and status code, is
+`control_surfaces_groups_macros_spec.md`.
+
+Caps v10 and v11 are the I2C display bundle and its line alignment; both are
+specified in `control_surfaces_display_spec.md`. Neither changes `CsBinding`.
+
+Caps v12 adds `CsBinding.base_bright`, a per-LED brightness ceiling for
+`CS_TYPE_LED_PWM` carved from the former `reserved` byte at offset 9 (struct
+still 24 bytes; sections 2.2 and 6.6). Pre-v12 configs carry 0 there, which
+means full brightness, so nothing migrates and no directory version changes.
+
+Caps v14 appends nouns 57-60 for the subharmonic synthesizer (`SUBHARM`,
+`SUBHARM_LOW`, `SUBHARM_HIGH`, `SUBHARM_BOOST`; sections 4.3 and 5) with no
+structure or stored-config change; `noun_count` reads 61. The authority for the
+effect itself is `subharmonic_synth_spec.md`.
+
+Caps v19 appends nouns 70-73 for the tube preamp (`TUBE`, `TUBE_DRIVE`,
+`TUBE_TYPE`, `TUBE_MIX`; sections 4.3 and 5) with no structure or
+stored-config change; `noun_count` reads 74. All four dispatch through the one
+indexed command `REQ_SET_TUBE_PARAM`, whose payload is a float32 for every
+parameter kind, the bool and the enum included. The authority for the effect
+itself is `tube_preamp_spec.md`.
+
+Caps v20 appends nouns 74-78 for the output limiter (`LIMITER`,
+`LIMITER_THRESHOLD`, `LIMITER_RELEASE`, `LIMITER_LINK`, `LIMITER_GR`; sections
+4.3 and 5), each targeting an output, and one unit, `CS_UNIT_MS_LOG` (6,
+section 2.1). No structure or stored-config changes; `noun_count` reads 79. The
+four writable nouns dispatch through `REQ_LIMITER` with the output and parameter
+index packed into wValue and a float32 payload. A host must learn unit 6 before
+it can label or encode `LIMITER_RELEASE`. The authority for the effect itself
+is `output_limiter_spec.md`.
+
+Caps v21 appends noun 79, `PRESET_SAVE` (sections 4.3 and 5), a `TRIGGER` that
+saves the live state to the active preset slot. No structure or stored-config
+changes; `noun_count` reads 80.
+
+Caps v22 appends noun 80, `OUTPUT_LATENCY` (sections 4.3 and 5), a deferred
+enum over the seven output latency options. No structure or stored-config
+changes; `noun_count` reads 81.
 
 Writing style note: this doc avoids em-dashes per project convention.
 
@@ -78,8 +134,9 @@ v2 adds four orthogonal concepts to this model:
   gain/mute/enable, per-channel clip/level) or a channel plus a filter band
   (per-filter frequency/gain/Q/type/bypass) carry the address in the binding's
   `target` / `index` bytes. Section 4.4.
-- **Units**: continuous nouns declare a unit (dB, Hz, Q, percent, ms). Frequency
-  and Q step and map logarithmically; dB, percent, and ms linearly. Section 2.1.
+- **Units**: continuous nouns declare a unit (dB, Hz, Q, percent, ms, log ms).
+  Frequency, Q and log ms step and map logarithmically. dB, percent and ms step
+  linearly. Section 2.1.
 - **Acceleration and repeat**: encoders can accelerate on fast rotation;
   INC/DEC buttons can auto-repeat while held. Sections 6.3, 6.1.
 
@@ -175,10 +232,16 @@ the stepping law:
 | `CS_UNIT_Q` | 3 | 8.8 Q (Q 0.707 = 181) | logarithmic | 8.8 octaves | 1/12 octave | logarithmic |
 | `CS_UNIT_PERCENT` | 4 | 8.8 percent (1 % = 256) | linear | 8.8 percent | 1 % | linear |
 | `CS_UNIT_MS` | 5 | 8.8 ms (1 ms = 256) | linear | 8.8 ms | 0.1 ms | linear |
+| `CS_UNIT_MS_LOG` | 6 | plain integer ms | logarithmic | 8.8 octaves | 1/12 octave | logarithmic |
 
 `CS_UNIT_MS` is a caps-v4 addition (currently only `OUTPUT_DELAY`); its
 default step is 0.1 ms rather than the one-unit default of the other linear
 units, because whole-ms detents are too coarse for delay alignment.
+
+`CS_UNIT_MS_LOG` is a caps-v20 addition (currently only `LIMITER_RELEASE`). It
+exists because 8.8 ms tops out at 127.99 ms and a limiter release runs to
+1000 ms. It encodes and steps exactly like `CS_UNIT_HZ`: whole milliseconds in
+`value`/`range_min`/`range_max`, octaves in `step`.
 
 Logarithmic stepping multiplies: one detent scales the value by
 `2^(step_octaves)`, so a frequency knob moves in musically even ratios and a
@@ -194,8 +257,8 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `type` | `CsType` (0-6); `0` = slot cleared |
-| 1 | 1 | `noun` | `CsNoun` (0-48) |
+| 0 | 1 | `type` | `CsType` (0-10); `0` = slot cleared |
+| 1 | 1 | `noun` | `CsNoun` (0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21, 0-80 at caps v22; read `noun_count`) |
 | 2 | 1 | `action` | `CsAction` (0-11) |
 | 3 | 1 | `flags` | `CS_FLAG_*` bitfield (see 2.2.1); unknown bits are rejected with `CS_STATUS_INVALID_VALUE` |
 | 4 | 1 | `gpio[0]` | primary GPIO |
@@ -203,12 +266,15 @@ giving smooth, jitter-free knob behavior without flooding the dispatcher.
 | 6 | 1 | `event` | `CsEvent` (buttons: 0 = press, 1 = long, 2 = double); MUST be 0 for other types |
 | 7 | 1 | `target` | channel address for targeted nouns (section 4.4); 0 otherwise |
 | 8 | 1 | `index` | filter band for `CS_TARGET_DSP_BAND` nouns; 0 otherwise |
-| 9 | 1 | `reserved` | write 0 (rejected non-zero) |
+| 9 | 1 | `base_bright` | caps v12: brightness ceiling, percent 1-100; `0` = unset = full. PWM types (`CS_TYPE_LED_PWM`, `CS_TYPE_AUX_PWM`) only, rejected non-zero elsewhere |
 | 10 | 2 | `value` (int16) | `SET`/`MOMENTARY` target, `IND_EQUALS`/`IND_ABOVE` comparand; unit-encoded (2.1) |
 | 12 | 2 | `step` (int16) | `STEP`/`INC`/`DEC` size; `0` = the unit default (2.1) |
 | 14 | 2 | `range_min` (int16) | pot / `IND_LEVEL` span low end; both range fields `0` = the noun's full range |
 | 16 | 2 | `range_max` (int16) | pot / `IND_LEVEL` span high end |
-| 18 | 6 | `reserved2[6]` | write 0 (rejected non-zero) |
+| 18 | 2 | `on_delay` (uint16) | caps v8: raw condition must hold true this long before the LED turns on; 0.1 s units, 0 = immediate. LED types with `IND_EQUALS`/`IND_ABOVE` and the aux output types only; rejected non-zero elsewhere |
+| 20 | 2 | `off_delay` (uint16) | caps v8: raw condition must hold false this long before the LED turns off; same rules |
+| 22 | 1 | `extras` | caps v18: type-extras flags. `CS_AUX_X_*` on `CS_TYPE_AUX_OUT`/`CS_TYPE_AUX_PWM` slots (boot state, boot-saved, linear duty; `control_surfaces_aux_spec.md`); write 0 on every other type, rejected non-zero |
+| 23 | 1 | `reserved2` | write 0 (rejected non-zero) |
 
 #### 2.2.1 Flags
 
@@ -235,7 +301,7 @@ the firmware stores and what `REQ_GET_ALL_PARAMS` does **not** contain.
 | 1 | 3 | `reserved[3]` | 0 |
 | 4 | 384 | `bindings[16]` | sixteen 24-byte `CsBinding` records |
 
-### 2.4 `CsTypeDesc` (4 bytes) and `CsCapsHeader` (40 bytes)
+### 2.4 `CsTypeDesc` (4 bytes) and `CsCapsHeader` (52 bytes)
 
 `CsTypeDesc`:
 
@@ -249,26 +315,34 @@ the firmware stores and what `REQ_GET_ALL_PARAMS` does **not** contain.
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
-| 0 | 1 | `caps_version` | capability format version (7) |
+| 0 | 1 | `caps_version` | capability format version (21) |
 | 1 | 1 | `max_bindings` | `CS_MAX_BINDINGS` (16) |
-| 2 | 1 | `type_count` | `CS_TYPE_COUNT` (8); the type table has this many entries, indexed by `CsType` |
-| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (51) |
-| 4 | 32 | `types[8]` | eight `CsTypeDesc`, one per `CsType` including index 0 (`NONE`, all-zero) |
-| 36 | 1 | `max_ir_commands` | `CS_MAX_IR_COMMANDS` (16) |
-| 37 | 3 | `reserved[3]` | 0 |
+| 2 | 1 | `type_count` | `CS_TYPE_COUNT` (11); the type table has this many entries, indexed by `CsType` |
+| 3 | 1 | `noun_count` | `CS_NOUN_COUNT` (74) |
+| 4 | 44 | `types[11]` | eleven `CsTypeDesc`, one per `CsType` including index 0 (`NONE`, all-zero) |
+| 48 | 1 | `max_ir_commands` | `CS_MAX_IR_COMMANDS` (16) |
+| 49 | 1 | `max_groups` | `CS_MAX_GROUPS` (8) |
+| 50 | 1 | `max_macros` | `CS_MAX_MACROS` (8) |
+| 51 | 1 | `max_macro_steps` | `CS_MAX_MACRO_STEPS` (8) |
 
-Total `4 + 4*8 + 4 = 40` bytes. The v3 tail fields sit **after** the
+Total `4 + 4*11 + 4 = 52` bytes. The v3 tail fields sit **after** the
 variable-length type table; a host locates them at offset
-`4 + 4*type_count`, so a future type-table growth does not move them
-relative to the table end.
+`4 + 4*type_count`, so a type-table growth does not move them relative to the
+table end. Caps v18 is exactly such a growth, from 9 entries to 11.
 
 The `CS_TYPE_IR` type descriptor's action mask describes what its
 **commands** may do (the button action set); the container binding itself
 carries `noun = action = 0` (section 2.7).
 
+Caps v18 adds no header field beyond the two type-table entries. It adds the
+auxiliary output component types `CS_TYPE_AUX_OUT` (9) and `CS_TYPE_AUX_PWM`
+(10), both containers with an all-zero action mask, one pin and pin class ANY.
+Nouns 68 and 69 target the binding slot holding one, so their `target_count`
+reads `max_bindings`. See `control_surfaces_aux_spec.md`.
+
 ### 2.5 `CsNounDesc` (12 bytes)
 
-Returned by `REQ_GET_CS_CAPS` with `wValue = noun index` (0-48).
+Returned by `REQ_GET_CS_CAPS` with `wValue = noun index` (0..`noun_count`-1, 0-69 at caps v18, 0-73 at caps v19, 0-78 at caps v20, 0-79 at caps v21 and 0-80 at caps v22).
 
 | Off | Size | Field | Meaning |
 |----|------|-------|---------|
@@ -357,6 +431,15 @@ and is not part of `WireBulkParams`.
 ---
 
 ## 3. Command reference (`0x84`-`0x87`, `0x8B`-`0x8F`, `0x9D`-`0x9E`)
+
+The caps v9 group and macro commands `0x20`-`0x26` follow the same conventions
+but are documented in `control_surfaces_groups_macros_spec.md`; `REQ_CS_SAVE`
+and `REQ_CS_REVERT` below cover their config too. The caps v18 auxiliary
+output runtime commands `0x04`-`0x07` are specified in
+`control_surfaces_aux_spec.md`. An auxiliary output's configuration is an
+ordinary binding, so `REQ_SET_CS_BINDING`, `REQ_SET_CS_NAME`, `REQ_CS_SAVE`
+and `REQ_CS_REVERT` cover it with no special case. Its live on/off flag and
+level are runtime values, never dirty, and are carried across a revert.
 
 | Command | Code | Dir | wValue | wLength / payload | Response |
 |---------|------|-----|--------|-------------------|----------|
@@ -452,6 +535,7 @@ Surfaces extends it from `0x10`.
 | `0x1C` | `CS_STATUS_FLASH_ERROR` | the directory persist failed (`REQ_CS_SAVE`) |
 | `0x1D` | `CS_STATUS_IR_IN_USE` | another slot already holds the IR component (one receiver per device) |
 | `0x1E` | `CS_STATUS_NO_IR` | learn was armed with no live `CS_TYPE_IR` binding |
+| `0x26` | `CS_STATUS_INVALID_AUX` | the target slot is not an auxiliary output, or `CS_NOUN_AUX_LEVEL` targets a non-PWM aux slot (`control_surfaces_aux_spec.md`) |
 
 ### 3.4 Per-slot names (`REQ_SET_CS_NAME` / `REQ_GET_CS_NAME`)
 
@@ -578,7 +662,7 @@ pins -> PWM slice.
 - `REQ_GET_CS_CAPS`, `wValue = 0xFFFF` -> 40-byte `CsCapsHeader`: version, limits,
   the 8-entry type table (indexed by `CsType`), and the v3 tail
   (`max_ir_commands`).
-- `REQ_GET_CS_CAPS`, `wValue = 0..34` (a noun index) -> 12-byte `CsNounDesc` for
+- `REQ_GET_CS_CAPS`, `wValue = 0..51` (a noun index) -> 12-byte `CsNounDesc` for
   that noun. An out-of-range noun STALLs (USB) / returns ERROR (UART/I2C).
 - A noun whose `actions == 0` is unavailable on this platform (currently only
   `ADAT_ACTIVE` on RP2040); grey it out.
@@ -595,6 +679,15 @@ pins -> PWM slice.
 | `CS_TYPE_LED` | 5 | `IND_EQUALS`, `IND_ABOVE` | `0x0500` | 1 | ANY |
 | `CS_TYPE_LED_PWM` | 6 | `IND_EQUALS`, `IND_ABOVE`, `IND_LEVEL` | `0x0D00` | 1 | ANY |
 | `CS_TYPE_IR` | 7 | `INC`, `DEC`, `TOGGLE`, `SET`, `TRIGGER`, `MOMENTARY` (its **commands**; the container binding carries `noun = action = 0`) | `0x02BC` | 1 | ANY |
+| `CS_TYPE_DISPLAY` | 8 | (none; **container**, content set with `0x27`-`0x2B`) | `0x0000` | 2 | ANY |
+| `CS_TYPE_AUX_OUT` | 9 | (none; **container**, driven through `CS_NOUN_AUX`) | `0x0000` | 1 | ANY |
+| `CS_TYPE_AUX_PWM` | 10 | (none; **container**, driven through `CS_NOUN_AUX` and `CS_NOUN_AUX_LEVEL`) | `0x0000` | 1 | ANY |
+
+A container type owns its pins and carries no noun or action of its own.
+Controls address it by noun instead, which is why its action mask is
+`0x0000`. `CS_TYPE_DISPLAY` is specified in
+`control_surfaces_display_spec.md`, the two auxiliary output types in
+`control_surfaces_aux_spec.md`.
 
 Action bit positions (`CS_ACT_BIT(a) = 1 << a`): `ADJUST`=0, `STEP`=1, `INC`=2,
 `DEC`=3, `TOGGLE`=4, `SET`=5, `FOLLOW`=6, `TRIGGER`=7, `IND_EQUALS`=8,
@@ -658,8 +751,8 @@ Action-mask groups used below:
 | `LG_PRESENT` | 33 | BOOL | - | read-only | - | BOOL-RO |
 | `LG_MUTED` | 34 | BOOL | - | read-only | - | BOOL-RO |
 | `UPMIX` | 35 | BOOL | - | **RP2350 only** (mask 0 on RP2040) | - | BOOL-RW |
-| `UPMIX_CENTER_MODE` | 36 | ENUM | - | 2 (Passive/Logic); **RP2350 only** | - | ENUM-RW |
-| `UPMIX_SURROUND_MODE` | 37 | ENUM | - | 3 (Off/Passive/Logic); **RP2350 only** | - | ENUM-RW |
+| `UPMIX_CENTER_MODE` | 36 | ENUM | - | 3 (Sinner/Logician/Off); **RP2350 only** | - | ENUM-RW |
+| `UPMIX_SURROUND_MODE` | 37 | ENUM | - | 3 (Off/Sinner/Logician); **RP2350 only** | - | ENUM-RW |
 | `UPMIX_STRENGTH` | 38 | CONT | PERCENT | 0..100 %; **RP2350 only** | - | CONT-RW |
 | `UPMIX_WIDTH` | 39 | CONT | PERCENT | 0..100 %; **RP2350 only** | - | CONT-RW |
 | `UPMIX_PRESENCE` | 40 | CONT | DB | -12..+12 dB; **RP2350 only** | - | CONT-RW |
@@ -673,6 +766,24 @@ Action-mask groups used below:
 | `PRESET_RELOAD` | 48 | BOOL | - | - | - | `TRIGGER` (`0x0080`) |
 | `LOUDNESS_SPL` | 49 | CONT | DB | 40..100 dB SPL | - | CONT-RW |
 | `LOUDNESS_INTENSITY` | 50 | CONT | PERCENT | 0..127 % | - | CONT-RW |
+| `INPUT_LEVEL_MAX` | 51 | CONT | DB | -60..0 dB | - | CONT-RO |
+| `SUBHARM` | 57 | BOOL | - | - | - | BOOL-RW |
+| `SUBHARM_LOW` | 58 | CONT | DB | -30..+6 dB (-30 = band off) | - | CONT-RW |
+| `SUBHARM_HIGH` | 59 | CONT | DB | -30..+6 dB (-30 = band off) | - | CONT-RW |
+| `SUBHARM_BOOST` | 60 | CONT | DB | 0..+6 dB | - | CONT-RW |
+| `AUX` | 68 | BOOL | - | auxiliary output on/off, no audio meaning | AUX | BOOL-RW |
+| `AUX_LEVEL` | 69 | CONT | PERCENT | 0..100 % (`CS_TYPE_AUX_PWM` slots only) | AUX | CONT-RW |
+| `TUBE` | 70 | BOOL | - | - | - | BOOL-RW |
+| `TUBE_DRIVE` | 71 | CONT | DB | -30..+24 dB | - | CONT-RW |
+| `TUBE_TYPE` | 72 | ENUM | - | 17 (0 = Custom, 1..16 = tube styles) | - | ENUM-RW |
+| `TUBE_MIX` | 73 | CONT | PERCENT | 0..100 % (dry/wet) | - | CONT-RW |
+| `LIMITER` | 74 | BOOL | - | - | OUTPUT_CH | BOOL-RW |
+| `LIMITER_THRESHOLD` | 75 | CONT | DB | -30..0 dB | OUTPUT_CH | CONT-RW |
+| `LIMITER_RELEASE` | 76 | CONT | MS_LOG | 10..1000 ms | OUTPUT_CH | CONT-RW |
+| `LIMITER_LINK` | 77 | ENUM | - | 5 (0 = unlinked, 1..4 = link group) | OUTPUT_CH | ENUM-RW |
+| `LIMITER_GR` | 78 | CONT | DB | 0..30 dB, read-only | OUTPUT_CH | CONT-RO |
+| `PRESET_SAVE` | 79 | BOOL | - | - | - | `TRIGGER` (`0x0080`) |
+| `OUTPUT_LATENCY` | 80 | ENUM | - | 7 (value = option ID - 1: 0.67, 1, 2, 3, 4, 6, 8 ms) | - | ENUM-RW |
 
 The *effective* legal action set for a (type, noun) pair is the bitwise AND of
 its two masks. Example: an encoder (`STEP` only) on `USER_MUTE` (bool, no
@@ -692,6 +803,7 @@ input channels and 9 outputs, RP2040 has 2 and 5).
 | `CS_TARGET_OUTPUT_CH` | 2 | output channel 0..N-1 | (must be 0) |
 | `CS_TARGET_DSP_CH` | 3 | DSP channel (inputs first, then outputs) | (must be 0) |
 | `CS_TARGET_DSP_BAND` | 4 | DSP channel | filter band |
+| `CS_TARGET_AUX` | 5 | binding slot 0..15 holding a `CS_TYPE_AUX_OUT` / `CS_TYPE_AUX_PWM` component | (must be 0) |
 
 Valid bands for `CS_TARGET_DSP_BAND`: PEQ bands `0..channel_band_counts-1`
 (currently 10 per channel), plus, for `FILTER_FREQ` and `FILTER_BYPASS` only,
@@ -737,6 +849,7 @@ target and dispatches it.
 | `DAC_MUTE_TEST` | `REQ_TEST_DAC_HW_MUTE` (`0xEC`, GET) | `TRIGGER` pulses the DAC hardware mute for ~1 s so an installer can verify pin and polarity by ear. |
 | `CLIP_CH` | (read-only) | Per-channel clip latch bit (`target` = DSP channel). Clearing is global via the `CLIP` noun. |
 | `LEVEL` | (read-only) | Per-channel peak meter in dB (-60..0), `target` = DSP channel. Drives `IND_ABOVE` (signal-present LED) and `IND_LEVEL` (PWM meter LED). |
+| `INPUT_LEVEL_MAX` | (read-only) | Loudest channel of the active input in dB (-60..0), untargeted; the max over `peaks[0..active_input_channel_count())`, gated on `pipeline_producer_is_streaming()` so a stopped stream reads -60 (the silence floor) instead of the last frozen peak. Signal presence for the whole source; with `IND_ABOVE` and `off_delay` it drives an amplifier trigger output (8.2g). |
 | `SPDIF_LOCK` | (read-only) | 1 while the SPDIF receiver is locked. |
 | `SAMPLE_RATE` | (read-only) | Enum for `IND_EQUALS`: LED lit while the pipeline rate equals 44.1/48/96 kHz. An unrecognised rate matches nothing. |
 | `USB_STREAMING` | (read-only) | 1 while USB is the active input and the host stream is running. |
@@ -744,8 +857,8 @@ target and dispatches it.
 | `LG_PRESENT` | (read-only) | 1 while an LG Sound Sync source is detected. |
 | `LG_MUTED` | (read-only) | 1 while an LG source is present and reports muted. |
 | `UPMIX` | `REQ_UPMIX_SET_PARAM` (`0x4C`, wValue = 0, float) | Stereo upmixer enable (RP2350 only, mask 0 on RP2040; likewise the five nouns below). |
-| `UPMIX_CENTER_MODE` | `REQ_UPMIX_SET_PARAM` (wValue = 1) | Centre engine: 0 = Passive (fixed 0.7071 sum), 1 = Logic (adaptive correlation-steered extraction), 2 = Off (no centre output, L/R untouched; surrounds keep working). INC+WRAP cycles. |
-| `UPMIX_SURROUND_MODE` | `REQ_UPMIX_SET_PARAM` (wValue = 2) | Surround engine: 0 = Off, 1 = Passive (difference feed), 2 = Logic (Dolby low-complexity steering). INC+WRAP cycles. |
+| `UPMIX_CENTER_MODE` | `REQ_UPMIX_SET_PARAM` (wValue = 1) | Centre engine: 0 = Passive (fixed 0.7071 sum; displayed "Sinner"), 1 = Adaptive (correlation-steered extraction; displayed "Logician"), 2 = Off (no centre output, L/R untouched; surrounds keep working). INC+WRAP cycles. |
+| `UPMIX_SURROUND_MODE` | `REQ_UPMIX_SET_PARAM` (wValue = 2) | Surround engine: 0 = Off, 1 = Passive (difference feed; displayed "Sinner"), 2 = Adaptive (Dolby low-complexity steering; displayed "Logician"). INC+WRAP cycles. |
 | `UPMIX_STRENGTH` | `REQ_UPMIX_SET_PARAM` (wValue = 3) | Centre extraction strength 0..100 %. |
 | `UPMIX_WIDTH` | `REQ_UPMIX_SET_PARAM` (wValue = 4) | Centre width 0..100 % (0 = full removal from L/R, 100 = phantom kept). |
 | `UPMIX_PRESENCE` | `REQ_UPMIX_SET_PARAM` (wValue = 13) | Centre presence bell -12..+12 dB (both centre modes). |
@@ -755,23 +868,46 @@ target and dispatches it.
 | `PSYBASS_DRIVE` | `REQ_SET_PSYBASS_DRIVE` (`0x36`, float dB) | Odd-path clipper drive 0..18 dB. |
 | `PSYBASS_CHARACTER` | `REQ_SET_PSYBASS_CHARACTER` (`0x38`, float %) | Even<->odd harmonic blend 0..100 % (warm to aggressive). |
 | `PSYBASS_ORIGINAL` | `REQ_SET_PSYBASS_ORIGINAL` (`0x3A`, float dB) | Original low-band level -60..0 dB. |
+| `SUBHARM` | `REQ_SET_SUBHARM` (`0x10`, uint8 0/1) | Subharmonic synthesizer enable. |
+| `SUBHARM_LOW` | `REQ_SET_SUBHARM_LOW` (`0x12`, float dB) | 24-36 Hz sub level -30..+6 dB; the floor turns the band off. |
+| `SUBHARM_HIGH` | `REQ_SET_SUBHARM_HIGH` (`0x14`, float dB) | 36-56 Hz sub level -30..+6 dB; the floor turns the band off. |
+| `SUBHARM_BOOST` | `REQ_SET_SUBHARM_BOOST` (`0x16`, float dB) | LF boost bell 0..+6 dB, applied after the subs are summed. |
 | `OUTPUT_DELAY` | `REQ_SET_OUTPUT_DELAY` (`0x78`, wValue = `target`, float ms) | Per-output delay; bindable span is the full delay ring at 48 kHz (21 ms RP2040 / 42 ms RP2350). At 96 kHz the pipeline clamps in samples, exactly as for a host-set delay; the ms value round-trips unclamped. |
 | `PRESET_RELOAD` | `REQ_PRESET_LOAD` (`0x91`, GET, wValue = active slot) | `TRIGGER` reloads the currently active preset from flash via the deferred pipeline-safe path, discarding unsaved live edits. Device-global state (master volume in independent mode, output config, CS bindings) is untouched. |
 | `LOUDNESS_SPL` | `REQ_SET_LOUDNESS_REF` (`0x5A`, float dB SPL) | Reference listening level 40..100 dB SPL: the level at which the ISO 226 compensation reads flat. Lower it and the curve engages sooner as volume drops. |
 | `LOUDNESS_INTENSITY` | `REQ_SET_LOUDNESS_INTENSITY` (`0x5C`, float %) | Compensation depth, 100 % = the full ISO 226 contour difference. The vendor command accepts 0..200 %, but 8.8 percent caps the bindable span at 0..127 %. |
+| `AUX` | `REQ_SET_CS_AUX_STATE` (`0x04`, wValue = `target` = the aux slot, uint8 0/1) | Auxiliary output on/off; a pin with no audio meaning. See `control_surfaces_aux_spec.md`. |
+| `AUX_LEVEL` | `REQ_SET_CS_AUX_LEVEL` (`0x06`, wValue = `target` = the aux slot, uint16 LE 8.8 percent) | Auxiliary PWM output level, clamped at 100 % (25600). No rounding to whole percent, so any `step` is valid. |
+| `TUBE` | `REQ_SET_TUBE_PARAM` (`0x3E`, wValue = 0, float32 LE) | Tube preamp enable. The payload is a float32, not a byte, like every other index of this command. |
+| `TUBE_DRIVE` | `REQ_SET_TUBE_PARAM` (wValue = 3, float32 LE) | Knee position with automatic makeup gain, -30..24 dB. Small-signal level does not change with the setting. |
+| `TUBE_TYPE` | `REQ_SET_TUBE_PARAM` (wValue = 2, float32 LE) | Tube style 0..16; 0 is Custom, 1..16 each load a bias / asymmetry / hardness / sag row. INC+WRAP cycles. Sent as an integer-valued float, which the handler rounds and clamps. |
+| `TUBE_MIX` | `REQ_SET_TUBE_PARAM` (wValue = 13, float32 LE) | Dry/wet blend 0..100 %. |
+| `LIMITER` | `REQ_LIMITER` (`0x81`, wValue = `(target << 8) \| 0`, float32 LE) | Output limiter enable. On a linked output it switches every member of the link group, exactly as a host SET does. Enabling the first limiter or disabling the last one goes through the limiter's silent delay switch. |
+| `LIMITER_THRESHOLD` | `REQ_LIMITER` (wValue = `(target << 8) \| 1`, float32 LE) | Ceiling -30..0 dBFS; ganged across the link group. |
+| `LIMITER_RELEASE` | `REQ_LIMITER` (wValue = `(target << 8) \| 2`, float32 LE) | Release 10..1000 ms, log stepping (`CS_UNIT_MS_LOG`); ganged across the link group. |
+| `LIMITER_LINK` | `REQ_LIMITER` (wValue = `(target << 8) \| 3`, float32 LE) | Link group 0..4, 0 = unlinked. Joining a group adopts the group's enable, threshold and release. INC+WRAP cycles. Sent as an integer-valued float. |
+| `LIMITER_GR` | (read-only) | Gain reduction the output applied during the latest audio packet, in dB (0 = none), clamped to 30. Drives `IND_ABOVE` (a "limiting" LED) and `IND_LEVEL` (a PWM gain-reduction meter). |
+| `PRESET_SAVE` | `REQ_PRESET_SAVE` (`0x90`, GET, wValue = active slot) | `TRIGGER` saves the live state to the currently active preset slot via the deferred pipeline-safe path a host save takes. Device-global state (output config in independent mode, CS bindings) is not saved; those keep `REQ_SAVE_OUTPUT_CONFIG` and `REQ_CS_SAVE`. |
+| `OUTPUT_LATENCY` | `REQ_OUTPUT_LATENCY` (`0x03`, SET, 1-byte option ID = value + 1) | Requests an output latency option. Deferred (`CS_NDF_DEFERRED`): the main loop stores it in the directory and restarts every output together at the new target, exactly as a host SET does, so detents in flight coalesce and slot alignment is kept. Reads the *requested* option, not the one in force; a stream-only option (0.67 or 1 ms) chosen on USB input runs as 2 ms but still reads as chosen. INC+WRAP cycles. |
 
 ### 5.1 Enum stepping detail
 
 For `STEP`/`INC`/`DEC` on enum nouns, `CS_FLAG_WRAP` makes the ends wrap; without
 it the value clamps at 0 and `enum_count-1`. **`INC` + `WRAP` is the canonical
-"cycle" button** (cycle inputs, cycle crossfeed presets, cycle presets). For
-`PRESET`, stepping searches outward in the requested direction for the next
-occupied slot (honoring wrap), so a "next preset" button skips empty slots.
+"cycle" button** (cycle inputs, cycle crossfeed presets, cycle presets).
+
+Some enums are sparse at runtime, and stepping searches outward in the
+requested direction for the next value actually on offer (honoring wrap):
+`PRESET` skips empty slots, `DISPLAY_PAGE` skips inactive pages, and
+`INPUT_SOURCE` skips sources that are not selectable, meaning a disabled
+optional SPDIF input (2-4) and ADAT when disabled or unsupported. Without the
+skip, a step lands on one of those values, its setter silently refuses it,
+and the control reads as dead at the ends of the range.
 
 ### 5.2 Continuous stepping / adjust detail
 
 - `INC`/`DEC`/`STEP` on a continuous noun move by `step` (unit default when 0),
-  linearly for dB/percent and multiplicatively for Hz/Q, clamped to the noun
+  linearly for dB/percent/ms and multiplicatively for Hz/Q/log ms, clamped to the noun
   range. Encoder acceleration multiplies the number of steps (6.3).
 - `ADJUST` (pot) maps the knob position across the noun's full range, or across
   `[range_min, range_max]` when either field is non-zero (a custom span,
@@ -884,23 +1020,60 @@ so rapid detents on two different filter knobs cannot overwrite each other.
   LED is `LEVEL` + `IND_ABOVE` with `value = -45 dB`).
 - The pin is initialized to "off" at claim and only re-driven on change.
   Indicator evaluation is decimated to **every 8 ms**, staggered across slots.
+- **Condition timing (caps v8):** `on_delay`/`off_delay` (0.1 s units) filter
+  the raw condition like a PLC TON/TOF timer: it must hold continuously true
+  for `on_delay` before the LED lights, and continuously false for
+  `off_delay` before it goes out; any blip restarts the pending edge. 0 (the
+  default) = immediate. The filter acts on the logical condition;
+  `CS_FLAG_INVERT` then only flips drive polarity, so the delays keep their
+  meaning for active-low wiring: `on_delay` always gates the
+  condition-becoming-true edge, whichever pin level that maps to.
+  Timing is wall-clock (`time_us_64`-derived), so a slow or stalled main
+  loop (e.g. a flash-write blackout) can only make the LED follow an edge
+  late, never early, and cannot stretch a minute-scale delay; a fresh
+  binding starts "off" and counts `on_delay` from activation if its
+  condition is already true. Delays on `IND_LEVEL` or any non-LED type are
+  rejected with `CS_STATUS_INVALID_VALUE`.
+- An LED may optionally follow `CS_NOUN_AUX` (`IND_EQUALS`, `value = 1`) as an
+  extra indicator that an auxiliary output is on. Since caps v18 the aux
+  output owns its own pin, so this is decoration rather than the mechanism.
+  See `control_surfaces_aux_spec.md`.
 
 ### 6.6 PWM LEDs (1 GPIO, hardware PWM)
 
 - `CS_TYPE_LED_PWM` drives the LED from the pin's hardware PWM slice
-  (wrap 4095 at sysclk/16, a ~2 kHz carrier). Nothing else in the firmware
-  uses PWM, so all slices are free; still, two PWM LEDs must not land on the
+  (wrap 4095 at sysclk/16, a ~2 kHz carrier). Only Control Surfaces uses PWM,
+  so all slices are free; still, two PWM components must not land on the
   same **slice+channel output** (e.g. GPIO 0 and GPIO 16 are both slice 0
   channel A on RP2040); that is rejected with `CS_STATUS_PWM_CONFLICT`.
-  Two PWM LEDs on the same slice but different channels (e.g. GPIO 0 and 1)
-  are fine.
+  Two on the same slice but different channels (e.g. GPIO 0 and 1) are fine.
+  `CS_TYPE_AUX_PWM` counts as a PWM component here and shares the same
+  carrier, conflict rule and slice-release rule.
 - Actions: `IND_LEVEL` (brightness follows the noun value across the noun
   range or the custom `[range_min, range_max]` span, with a squared
   perceptual curve; a per-channel VU-style meter LED is `LEVEL` +
   `IND_LEVEL`), plus `IND_EQUALS`/`IND_ABOVE` as full-on/off.
+- **Brightness ceiling (caps v12):** `base_bright` (percent 1-100, 0 = full)
+  scales the computed duty, so a meter keeps its whole sweep and only its top
+  end moves; it applies to the full-on/off actions too, which is how a panel
+  of indicators is dimmed as a set. The scale is **linear in duty** (the
+  perceptual curve belongs to the `IND_LEVEL` mapping, and squaring here
+  would round a 1% ceiling to fully off at wrap 4095). It is applied before
+  `CS_FLAG_INVERT`, so an active-low LED keeps a full-rail off state.
+  A future global Panel Brightness noun is intended to multiply into this
+  per-LED value for LEDs that opt in, via bits in the `extras` byte at offset
+  22 (caps v18 uses that byte only on the auxiliary output types).
 - **`CS_FLAG_INVERT`** inverts the duty cycle for active-low wiring.
 - Refresh is decimated like plain LEDs (8 ms); brightness changes are applied
   only when the computed level changes.
+- `on_delay`/`off_delay` (6.5) apply to the `IND_EQUALS`/`IND_ABOVE` full-on/off
+  actions; they are rejected on `IND_LEVEL` (a continuous level has no boolean
+  edge to time).
+- A PWM LED may optionally follow `CS_NOUN_AUX_LEVEL` (`IND_LEVEL`) as an
+  extra indicator of an auxiliary output's level, with the same perceptual
+  curve, `base_bright` ceiling and `range_min`/`range_max` span. Since caps
+  v18 a `CS_TYPE_AUX_PWM` slot dims its own pin, so this is decoration rather
+  than the mechanism. See `control_surfaces_aux_spec.md`.
 
 ### 6.7 Poll budget
 
@@ -1048,13 +1221,16 @@ makes push the normal `PARAM_CHANGED` with `source = PARAM_SRC_GPIO`.
 ## 8. App integration patterns
 
 All multi-byte fields little-endian. `slot` is 0-15. Field offsets per 2.2:
-`type,noun,action,flags @0-3`, `gpio @4-5`, `event,target,index,rsv @6-9`,
-`value @10`, `step @12`, `range_min @14`, `range_max @16`, `reserved2 @18-23`.
+`type,noun,action,flags @0-3`, `gpio @4-5`, `event,target,index @6-8`,
+`base_bright @9`, `value @10`, `step @12`, `range_min @14`, `range_max @16`,
+`on_delay @18`, `off_delay @20`, `extras @22`, `reserved2 @23`.
 
 ### 8.1 Enumerate capabilities (do this at connect)
 
-1. `GET 0x86, wValue=0xFFFF` -> 32-byte `CsCapsHeader`. Read `type_count`,
-   `noun_count`, `max_bindings`, and the seven `CsTypeDesc` entries.
+1. `GET 0x86, wValue=0xFFFF` -> 52-byte `CsCapsHeader`. Read `type_count`,
+   `noun_count`, `max_bindings`, and the `type_count` `CsTypeDesc` entries.
+   Locate the tail fields at offset `4 + 4*type_count`; never assume a fixed
+   header length.
 2. For each noun `n` in `0 .. noun_count-1`: `GET 0x86, wValue=n` -> 12-byte
    `CsNounDesc`. Cache kind, unit, enum_count, range, target kind/count,
    dflags, and the accepted-action mask. Skip nouns with `actions == 0`.
@@ -1133,6 +1309,26 @@ RP2350 example: output 1 is DSP channel 8. `type=LED_PWM(6)`,
 
 Configure the signal first (`REQ_SIGGEN_SET_CONFIG`); the button starts and
 stops whatever config is applied.
+
+### 8.2g Amplifier trigger on GPIO 22: on with signal, off after 10 min idle
+
+The GPIO (through a driver transistor) feeds an amplifier's 12 V trigger
+input. `type=LED(5)`, `noun=INPUT_LEVEL_MAX(51=0x33)`,
+`action=IND_ABOVE(10=0x0A)`, `value=-50 dB(0xCE00)`,
+`off_delay=6000(0x1770)` = 600 s. The pin goes high the moment any channel
+of the active input crosses -50 dB and drops only after 10 unbroken minutes
+below it.
+
+```
+05 33 0A 00 16 FF 00 00 00 00 00 CE 00 00 00 00 00 00 00 00 70 17 00 00
+```
+
+Two integration cautions. Keep the threshold above -60 dB: the meter floor
+is -60 (silence and "no stream" both read as it), and `IND_ABOVE` at exactly
+-60 matches everything. And any rebind, `REQ_CS_REVERT`, or boot re-apply of
+the slot briefly releases the GPIO and restarts the filter from "off"; for a
+real amplifier trigger that is a power cycle, so reconfigure the panel with
+the amp path muted or expect the amp to drop out.
 
 ### 8.3 Clear a binding
 
@@ -1302,7 +1498,60 @@ are flash-persistent) and try the decoder before the hash fallback.
 
 ## 11. Compatibility
 
-### 11.1 v6 -> v7 (caps version 7, directory unchanged)
+Caps v9 and later carry their compatibility notes in the companion specs.
+Groups and macros (caps v9, directory V18) are in
+`control_surfaces_groups_macros_spec.md`, the I2C display bundle (caps
+v10-v13, directory V19) in `control_surfaces_display_spec.md`, and auxiliary
+outputs (caps v18, directory V21) in `control_surfaces_aux_spec.md`. Caps
+v14-v16 appended subharmonic synthesizer nouns and widened three of their
+ranges, with no structure or stored-config change. Caps v19 appends the four
+tube preamp nouns (70-73), again with no structure or stored-config change;
+the effect itself is specified in `tube_preamp_spec.md`. Caps v20 appends the
+five output limiter nouns (74-78) and unit `CS_UNIT_MS_LOG` (6), with no
+structure or stored-config change; a host that predates it must not guess an
+encoding for unit 6.
+
+**Caps v17 never shipped.** It modelled auxiliary outputs as a separate table
+of eight pinless on/off + level values (`CsAuxCfg` / `CsAuxConfig`, commands
+`0x02`-`0x07`, directory V20) that an LED binding had to follow to reach a
+pin. No device or host ever ran it. Caps v18 replaces it outright.
+
+**Caps v16 -> v18.** An auxiliary output is a component in a binding slot that
+owns its GPIO. Two type-table entries are appended, `CS_TYPE_AUX_OUT` (9) and
+`CS_TYPE_AUX_PWM` (10), so `CS_TYPE_COUNT` is 11 and `CsCapsHeader` grows from
+44 to 52 bytes. A host that already locates the v3 tail at `4 + 4*type_count`
+needs no change; one that hardcoded the header length does. Two nouns are
+appended (68, 69), one target kind is added (`CS_TARGET_AUX` = 5, addressing
+the binding slot), one status code is added (`CS_STATUS_INVALID_AUX` =
+`0x26`), and four runtime commands are added (`0x04`-`0x07`). `CsBinding` byte
+22 becomes `extras`, which must stay 0 on every non-aux type, so pre-v18
+bindings remain valid unchanged. Every other structure keeps its size and
+every other GET keeps its length, so external clients doing exact-length
+readback are unaffected until they opt in. The directory becomes V21, which is
+byte-identical to V19; the V20 aux table is dropped, so any aux output
+configured on a V20 build is lost and must be recreated as a binding slot.
+
+### 11.1 v7 -> v8 (caps version 8, directory unchanged)
+
+- **No structure size or stored-config change.** `CsBinding` stays 24 bytes:
+  `on_delay` (offset 18) and `off_delay` (offset 20) are carved from the
+  former `reserved2[6]`, leaving `reserved2[2]`. Stored and in-flight v7
+  bindings carry zeros there, which decode as "no delay", i.e. exactly the
+  v7 behavior; the directory does not migrate.
+- The delays are accepted only on `CS_TYPE_LED`/`CS_TYPE_LED_PWM` with
+  `IND_EQUALS`/`IND_ABOVE`; every other type/action combination (and the IR
+  container) must still write 0 there or the binding is rejected with
+  `CS_STATUS_INVALID_VALUE`, so a v7 host that zero-fills reserved bytes
+  keeps working unchanged.
+- One appended noun: `INPUT_LEVEL_MAX` (51, `CS_UNIT_DB`, -60..0, read-only,
+  untargeted). `noun_count` reads 52.
+- **Downgrade:** a v8 config whose LED binding carries a nonzero delay fails
+  v7 firmware's reserved2 all-zero check, so that slot loads inactive
+  (`CS_STATUS_INVALID_VALUE` in `slot_status`) rather than reverting to
+  undelayed behavior; clear the delays before downgrading if the binding
+  must survive.
+
+### 11.2 v6 -> v7 (caps version 7, directory unchanged)
 
 - **No stored-config change and no structure size change.** The directory stays
   V17 and both caps and status structures keep their sizes; nothing migrates.
@@ -1315,7 +1564,7 @@ are flash-persistent) and try the decoder before the hash fallback.
   larger value in the int16 wire fields. A host wanting 128..200 % must set it
   over the vendor command directly.
 
-### 11.2 v5 -> v6 (caps version 6, directory V17)
+### 11.3 v5 -> v6 (caps version 6, directory V17)
 
 - **Stored configs migrate automatically.** A V16 directory migrates to V17 on
   first boot: `cs_ir` is the last directory member, so every earlier field keeps
@@ -1331,7 +1580,7 @@ are flash-persistent) and try the decoder before the hash fallback.
   check and rebuilds a fresh directory (presets and CS config are lost); it does
   not misparse.
 
-### 11.3 v4 -> v5 (caps version 5, directory unchanged)
+### 11.4 v4 -> v5 (caps version 5, directory unchanged)
 
 - **No stored-config change and no structure size change.** The directory stays
   V11 and both caps and status structures keep their sizes; nothing migrates.
@@ -1345,7 +1594,7 @@ are flash-persistent) and try the decoder before the hash fallback.
   remapped existing hosts and saved presets. A front panel is free to cycle the
   modes in any order it likes.
 
-### 11.4 v3 -> v4 (caps version 4, directory unchanged)
+### 11.5 v3 -> v4 (caps version 4, directory unchanged)
 
 - **No stored-config change.** The directory stays V11; bindings, IR commands,
   and names are byte-identical, so no migration runs and firmware
@@ -1359,7 +1608,7 @@ are flash-persistent) and try the decoder before the hash fallback.
 - The six upmixer nouns are RP2350-only: on RP2040 their action masks read 0
   (unavailable), the same convention as `ADAT_ACTIVE`.
 
-### 11.5 v2 -> v3 (caps version 3, directory V11)
+### 11.6 v2 -> v3 (caps version 3, directory V11)
 
 - **Stored configs migrate automatically.** A V10 directory migrates to V11
   on first boot by appending the (empty) IR command table; bindings and
@@ -1378,7 +1627,7 @@ are flash-persistent) and try the decoder before the hash fallback.
   version check and rebuilds a fresh directory (presets and CS config are
   lost); it does not misparse.
 
-### 11.6 v1 -> v2
+### 11.7 v1 -> v2
 
 - **Stored configs migrate automatically.** A device with a V8 directory (v1
   16-byte bindings, 8 slots) migrates on first boot: the 8 bindings carry

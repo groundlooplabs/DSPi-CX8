@@ -15,10 +15,15 @@
 #include "usb_audio.h"
 #include "audio_input.h"
 #include "spdif_input.h"
+#include "soft_vcxo.h"
+#include "clock_diag.h"
 #include "i2s_input.h"
 #include "lg_sound_sync.h"
 #include "dac_hw_mute.h"
 #include "audio_pipeline.h"
+#include "output_latency.h"
+#include "loop_prof.h"
+#include "bg_job.h"
 #include "config.h"
 #include "dsp_pipeline.h"
 #include "crossover.h"
@@ -31,11 +36,16 @@
 #include "uart_control.h"
 #include "i2c_control.h"
 #include "control_surfaces.h"
+#include "build_info.h"
 #include "pdm_generator.h"
 #include "siggen.h"
+#include "rta.h"
+#include "tube.h"
+#include "limiter.h"
 #include "upmix.h"
 #include "adat_output.h"
 #include "adat_input.h"
+#include "input_source_names.h"
 #include "loopback.h"   // DSPI_LOOPBACK glitch counters (self-guarded; empty otherwise)
 #include "usb_descriptors.h"
 #include "tusb.h"
@@ -159,6 +169,14 @@ bool vendor_is_bulk_set(uint8_t bRequest, uint16_t wLength) {
            wLength <= sizeof(WireBulkParams);
 }
 
+// GETs that answer out of bulk_param_buf across several EP0 packets: the
+// lock is taken at SETUP and held to the ACK, so all three sites must agree.
+static inline bool vendor_is_bulk_get(uint8_t bRequest) {
+    return bRequest == REQ_GET_ALL_PARAMS || bRequest == REQ_RTA_GET_BANDS_ALL;
+}
+_Static_assert(RTA_MAX_TRACKED * sizeof(RtaBandFrame) <= WIRE_BULK_BUF_SIZE,
+               "REQ_RTA_GET_BANDS_ALL must fit bulk_param_buf");
+
 // --- Chunked bulk-params sessions (USB only; see 0xA2/0xA3 in config.h) ---
 // A session spans multiple EP0 control transfers, so the bulk lock must
 // survive intervening chunk SETUPs; the SETUP-stage USB-owner cleanup
@@ -201,6 +219,32 @@ static void vendor_send_response(const void *data, uint16_t len);
 // Forward declarations: SET data-stage and GET dispatch.
 static bool vendor_handle_set_data(tusb_control_request_t const *req);
 static bool vendor_handle_get(tusb_control_request_t const *req);
+static bool vendor_handle_set_body(tusb_control_request_t const *req);
+static bool vendor_handle_get_body(tusb_control_request_t const *req);
+
+// Every transport reaches the command bodies through these two, so on
+// DSPI_LOOP_PROF builds they record each opcode's worst handler time.
+static bool vendor_handle_set_data(tusb_control_request_t const *req) {
+#ifdef DSPI_LOOP_PROF
+    uint32_t t0 = time_us_32();
+    bool ok = vendor_handle_set_body(req);
+    loop_prof_opcode(req->bRequest, time_us_32() - t0);
+    return ok;
+#else
+    return vendor_handle_set_body(req);
+#endif
+}
+
+static bool vendor_handle_get(tusb_control_request_t const *req) {
+#ifdef DSPI_LOOP_PROF
+    uint32_t t0 = time_us_32();
+    bool ok = vendor_handle_get_body(req);
+    loop_prof_opcode(req->bRequest, time_us_32() - t0);
+    return ok;
+#else
+    return vendor_handle_get_body(req);
+#endif
+}
 
 // Shim type preserved from the pico-extras era so the SET handler case
 // bodies (which still read `buffer->data_len` and `buffer->data`) compile
@@ -326,6 +370,9 @@ static const uint8_t default_output_pins[NUM_PIN_OUTPUTS] = {
 };
 
 bool is_valid_gpio_pin(uint8_t pin) {
+#ifdef DSPI_PLATFORM_PINS
+    return dspi_platform_pin_valid(DSPI_PIN_FN_ANY, pin);
+#else
     // GPIO 16/17 are general-purpose again since the debug UART was removed;
     // when the UART control interface claims them, is_pin_in_use() covers it.
     if (pin >= 23 && pin <= 25) return false;   // Power/LED
@@ -334,19 +381,25 @@ bool is_valid_gpio_pin(uint8_t pin) {
 #else
     return pin <= 28;
 #endif
+#endif
 }
 
-// Pin claimed by a "fixed" peripheral: a pin output, the I2S MCK, the SPDIF RX
-// input, or the DAC hardware-mute.  Deliberately EXCLUDES the I2S BCK/LRCLK
-// clocks and the I2S RX data pins — those have use-dependent rules the callers
-// below apply (the clocks are reserved only while running for general queries,
-// but treated as always-claimed when validating an I2S RX data pin).
-static bool pin_used_by_fixed_peripheral(uint8_t pin, uint8_t exclude_output) {
+// A pin's validity for one function. On the RP2040 and RP2350 this is is_valid_gpio_pin() itself;
+// a DSPI_PLATFORM_PINS build applies the platform's rule for that function (platform_pins.h).
+#ifdef DSPI_PLATFORM_PINS
+#define PIN_VALID_FOR(fn, pin) dspi_platform_pin_valid(fn, pin)
+#else
+#define PIN_VALID_FOR(fn, pin) is_valid_gpio_pin(pin)
+#endif
+
+// Pin claimed by a "fixed" peripheral other than MCK (outputs, SPDIF RX, ADAT,
+// DAC mute, control pins).  Excludes the I2S clocks and RX data pins, whose
+// use-dependent rules the callers below apply.
+static bool pin_used_by_fixed_peripheral_except_mck(uint8_t pin, uint8_t exclude_output) {
     for (int i = 0; i < NUM_PIN_OUTPUTS; i++) {
         if (i == exclude_output) continue;
         if (output_pins[i] == pin) return true;
     }
-    if (i2s_mck_enabled && pin == i2s_mck_pin) return true;   // MCK (if enabled)
 #if PICO_RP2350
     // ADAT data pin: claimed only while ADAT is config-enabled (mirrors MCK).
     if (adat_output_config_enabled() && pin == adat_output_pin()) return true;
@@ -365,6 +418,12 @@ static bool pin_used_by_fixed_peripheral(uint8_t pin, uint8_t exclude_output) {
     if (i2c_ctrl_owns_pin(pin)) return true;                  // I2C control (if live)
     if (control_surfaces_owns_pin(pin)) return true;         // Control Surfaces (live bindings)
     return false;
+}
+
+// The full fixed-peripheral set: the above plus an enabled MCK.
+static bool pin_used_by_fixed_peripheral(uint8_t pin, uint8_t exclude_output) {
+    if (i2s_mck_enabled && pin == i2s_mck_pin) return true;   // MCK (if enabled)
+    return pin_used_by_fixed_peripheral_except_mck(pin, exclude_output);
 }
 
 bool is_pin_in_use(uint8_t pin, uint8_t exclude) {
@@ -388,29 +447,24 @@ bool is_pin_in_use(uint8_t pin, uint8_t exclude) {
     return false;
 }
 
-// True if `pin` is the data pin of an I2S RX stereo pair other than
-// `exclude_pair`, active OR inactive.  is_pin_in_use() only reserves the
-// currently-active pairs (so the inactive placeholder pins never block other
-// functions in stereo mode); this is the complementary guard that keeps all
-// configured pair pins mutually distinct, so raising i2s_input_channels can
-// never bring two state machines up on the same GPIO.
-static bool i2s_rx_pair_pin_taken(uint8_t pin, uint8_t exclude_pair) {
-    for (int q = 0; q < I2S_RX_MAX_PAIRS; q++)
+// True if `pin` is the data pin of one of the first `n_pairs` I2S RX pairs other
+// than `exclude_pair`.  Inactive pairs' parked pins reserve nothing, so every
+// path that raises the active count must re-check with the new count.
+static bool i2s_rx_pair_pin_taken(uint8_t pin, uint8_t exclude_pair, uint8_t n_pairs) {
+    for (int q = 0; q < n_pairs && q < I2S_RX_MAX_PAIRS; q++)
         if (q != exclude_pair && i2s_rx_pin[q] == pin)
             return true;
     return false;
 }
 
-// PIN_CONFIG_* status for assigning `pin` to I2S RX stereo `pair`.  Unlike a bare
-// is_pin_in_use() check, the I2S BCK/LRCLK clocks are treated as ALWAYS claimed:
-// an I2S RX data pin coexists with the clocks whenever the input runs, so it must
-// avoid them even while I2S is currently inactive (otherwise the clash would only
-// surface on the switch INTO I2S).  Also rejects a pin already on another pair.
-static uint8_t check_i2s_rx_pin(uint8_t pin, uint8_t pair) {
-    if (!is_valid_gpio_pin(pin))                              return PIN_CONFIG_INVALID_PIN;
+// PIN_CONFIG_* status for `pin` on I2S RX `pair` when `n_pairs` pairs are active.
+// The BCK/LRCLK clocks count as ALWAYS claimed, so a clash cannot first surface
+// on the switch INTO I2S.
+static uint8_t check_i2s_rx_pin(uint8_t pin, uint8_t pair, uint8_t n_pairs) {
+    if (!PIN_VALID_FOR(DSPI_PIN_FN_I2S_RX, pin))              return PIN_CONFIG_INVALID_PIN;
     if (i2s_clock_pin_claimed(pin))                           return PIN_CONFIG_PIN_IN_USE;
     if (pin_used_by_fixed_peripheral(pin, 0xFF))             return PIN_CONFIG_PIN_IN_USE;
-    if (i2s_rx_pair_pin_taken(pin, pair))                    return PIN_CONFIG_PIN_IN_USE;
+    if (i2s_rx_pair_pin_taken(pin, pair, n_pairs))           return PIN_CONFIG_PIN_IN_USE;
     return PIN_CONFIG_SUCCESS;
 }
 
@@ -422,7 +476,7 @@ static uint8_t check_i2s_rx_pin(uint8_t pin, uint8_t pair) {
 bool spdif_input_enable_acceptable(uint8_t idx) {
     if (idx == 0 || idx >= SPDIF_RX_NUM_INPUTS) return false;
     uint8_t pin = spdif_rx_pin_for_index(idx);
-    return is_valid_gpio_pin(pin) && !is_pin_in_use(pin, 0xFF);
+    return PIN_VALID_FOR(DSPI_PIN_FN_SPDIF_RX, pin) && !is_pin_in_use(pin, 0xFF);
 }
 
 // Validate a proposed I2S RX data-pin SET (the first `n_pairs` entries of
@@ -430,9 +484,8 @@ bool spdif_input_enable_acceptable(uint8_t idx) {
 // `bck_pin`: each active pin must be a valid GPIO, not a clock pin (BCK/LRCLK),
 // not used by a fixed peripheral, and mutually distinct.  The bulk/preset
 // restore paths use this to reject an inconsistent pushed/stored I2S config as a
-// unit before it can reach i2s_input_start().  `bck_pin` is passed explicitly
-// because a restore may set BCK in the same transaction, so the live value is
-// not yet updated when this runs.  `bck2_pin` is the secondary (slave-pair)
+// unit before it can reach i2s_input_start().  `bck_pin` is the master clock
+// base to check against.  `bck2_pin` is the secondary (slave-pair)
 // clock base when SPLIT clock-pin mode is in force, or 0xFF for none; data
 // pins must avoid both pairs.
 bool i2s_rx_pin_set_acceptable(const uint8_t *pins, uint8_t n_pairs,
@@ -440,7 +493,7 @@ bool i2s_rx_pin_set_acceptable(const uint8_t *pins, uint8_t n_pairs,
     if (n_pairs > I2S_RX_MAX_PAIRS) return false;
     for (uint8_t p = 0; p < n_pairs; p++) {
         uint8_t pin = pins[p];
-        if (!is_valid_gpio_pin(pin)) return false;
+        if (!PIN_VALID_FOR(DSPI_PIN_FN_I2S_RX, pin)) return false;
         if (pin == bck_pin || pin == (uint8_t)(bck_pin + 1)) return false;
         if (bck2_pin != 0xFF &&
             (pin == bck2_pin || pin == (uint8_t)(bck2_pin + 1))) return false;
@@ -463,12 +516,31 @@ bool i2s_rx_pin_set_acceptable(const uint8_t *pins, uint8_t n_pairs,
 // not-yet-restored RX pins would spuriously reject a valid stored config.  No
 // "reject while an I2S output is active" guard (cf. REQ_SET_I2S_BCK_PIN): a
 // restore installs the output config and the clock pair together as one set.
+#ifdef DSPI_PLATFORM_PINS
+static bool i2s_bck_pair_acceptable(uint8_t fn, uint8_t bck_pin) {
+#else
 bool i2s_bck_pin_acceptable(uint8_t bck_pin) {
+#endif
     uint8_t lrck = (uint8_t)(bck_pin + 1);
-    if (!is_valid_gpio_pin(bck_pin) || !is_valid_gpio_pin(lrck)) return false;
+    if (!PIN_VALID_FOR(fn, bck_pin) || !PIN_VALID_FOR(fn, lrck)) return false;
     if (pin_used_by_fixed_peripheral(bck_pin, 0xFF)) return false;
     if (pin_used_by_fixed_peripheral(lrck, 0xFF)) return false;
     return true;
+}
+#ifdef DSPI_PLATFORM_PINS
+bool i2s_bck_pin_acceptable(uint8_t bck_pin) {
+    return i2s_bck_pair_acceptable(DSPI_PIN_FN_I2S_CLK, bck_pin);
+}
+bool i2s_bck_slave_pin_acceptable(uint8_t bck_pin) {
+    return i2s_bck_pair_acceptable(DSPI_PIN_FN_I2S_CLK_SLAVE, bck_pin);
+}
+#endif
+
+// True if an enabled MCK may drive `pin` in a restore: valid and owned by no
+// other fixed peripheral.  Ignores MCK's own claim so a kept pin passes.  The
+// later BCK check covers the clock pair against MCK; RX data pins check MCK.
+bool i2s_mck_pin_acceptable(uint8_t pin) {
+    return PIN_VALID_FOR(DSPI_PIN_FN_MCK, pin) && !pin_used_by_fixed_peripheral_except_mck(pin, 0xFF);
 }
 
 #if PICO_RP2350
@@ -476,7 +548,7 @@ bool i2s_bck_pin_acceptable(uint8_t bck_pin) {
 // restore paths.  ADAT is a push-pull output driver, so a collision with any
 // owned pin is driver contention; ADAT's own current claim never blocks it.
 bool adat_pin_acceptable(uint8_t pin) {
-    if (!is_valid_gpio_pin(pin)) return false;
+    if (!PIN_VALID_FOR(DSPI_PIN_FN_ADAT_OUT, pin)) return false;
     if (adat_output_config_enabled() && pin == adat_output_pin()) return true;
     return !is_pin_in_use(pin, 0xFF);
 }
@@ -484,10 +556,16 @@ bool adat_pin_acceptable(uint8_t pin) {
 // True if `pin` is acceptable as the ADAT input (RX) GPIO for the bulk/preset
 // restore paths.  The RX only listens (input-enable, no funcsel), so sharing
 // the ADAT TX pin is the supported zero-hardware loopback self-test; any other
-// owned pin is a conflict.
+// owned pin is a conflict.  The share applies only while ADAT output is enabled:
+// a disabled output's stored pin is free for anything else to take.
 bool adat_input_pin_acceptable(uint8_t pin) {
-    if (!is_valid_gpio_pin(pin)) return false;
-    if (pin == adat_output_pin()) return true;
+    if (!PIN_VALID_FOR(DSPI_PIN_FN_ADAT_IN, pin)) return false;
+    if (adat_output_config_enabled() && pin == adat_output_pin()) return true;
+#ifdef DSPI_PLATFORM_PINS
+    // A platform build's ADAT input may share S/PDIF input 1's pin, its one receiver input; DSPi runs
+    // one input source at a time.
+    if (pin == spdif_rx_pin) return true;
+#endif
     return !is_pin_in_use(pin, 0xFF);
 }
 #endif
@@ -512,7 +590,7 @@ uint8_t ctrl_iface_check_pin(uint8_t pin) {
 // Returns false for a bRequest with no SET case so external transports can
 // report ERROR instead of a false OK.  The USB path ignores the result (an
 // unknown SET is ACKed, preserving long-standing host-visible behavior).
-static bool vendor_handle_set_data(tusb_control_request_t const *req) {
+static bool vendor_handle_set_body(tusb_control_request_t const *req) {
     (void)req;
     bool handled = true;
     // Shim for legacy handler bodies below.  The real payload was delivered
@@ -691,33 +769,22 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
             }
             break;
 
-        case REQ_SET_CHANNEL_GAIN: {
-            uint8_t ch = vendor_last_wValue & 0xFF;
-            if (ch < 3 && buffer->data_len >= 4) {
-                float db;
-                memcpy(&db, vendor_rx_buf, 4);
-                channel_gain_db[ch] = db;
-                float linear = powf(10.0f, db / 20.0f);
-                channel_gain_mul[ch] = (int32_t)(linear * 32768.0f);
-                channel_gain_linear[ch] = linear;
-                notify_param_write(
-                    (uint16_t)(offsetof(WireBulkParams, legacy.gain_db) + ch * sizeof(float)),
-                    sizeof(float), &db);
+        case REQ_SET_INPUT_SOURCE_NAME:
+            // Persisted on the main loop; an invalid source is a no-op.  The
+            // high-byte check matches the GET, which STALLs on it.
+            if (buffer->data_len > 0 && vendor_last_wValue <= 0xFF) {
+                (void)input_source_name_stage((uint8_t)vendor_last_wValue,
+                                              vendor_rx_buf, buffer->data_len,
+                                              _dispatch_src);
             }
             break;
-        }
 
-        case REQ_SET_CHANNEL_MUTE: {
-            uint8_t ch = vendor_last_wValue & 0xFF;
-            if (ch < 3 && buffer->data_len >= 1) {
-                channel_mute[ch] = (vendor_rx_buf[0] != 0);
-                uint8_t v = channel_mute[ch] ? 1 : 0;
-                notify_param_write(
-                    (uint16_t)(offsetof(WireBulkParams, legacy.mute) + ch),
-                    1, &v);
+        case REQ_SET_DEVICE_NAME:
+            // Persisted on the main loop with the source names.
+            if (buffer->data_len > 0 && vendor_last_wValue == 0) {
+                device_name_stage(vendor_rx_buf, buffer->data_len, _dispatch_src);
             }
             break;
-        }
 
         case REQ_SET_LOUDNESS:
             if (buffer->data_len >= 1) {
@@ -919,6 +986,158 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
                 uint16_t m = psybass_config.output_mask;
                 notify_param_write(offsetof(WireBulkParams, psybass.output_mask),
                                    2, (const uint8_t *)&m);
+            }
+            break;
+
+        // Subharmonic Synthesizer Commands (same apply model as psybass)
+        case REQ_SET_SUBHARM:
+            if (buffer->data_len >= 1) {
+                subharm_config.enabled = (vendor_rx_buf[0] != 0);
+                subharm_update_pending = true;
+                uint8_t v = subharm_config.enabled ? 1 : 0;
+                notify_param_write(offsetof(WireBulkParams, subharm.enabled), 1, &v);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_LOW:
+        case REQ_SET_SUBHARM_HIGH:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_LEVEL_MIN) val = SUBHARM_LEVEL_MIN;
+                if (val > SUBHARM_LEVEL_MAX) val = SUBHARM_LEVEL_MAX;
+                bool low = (vendor_last_request == REQ_SET_SUBHARM_LOW);
+                if (low) subharm_config.low_db = val; else subharm_config.high_db = val;
+                subharm_update_pending = true;
+                notify_param_write(low ? offsetof(WireBulkParams, subharm.low_db)
+                                       : offsetof(WireBulkParams, subharm.high_db),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_BOOST:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_BOOST_MIN) val = SUBHARM_BOOST_MIN;
+                if (val > SUBHARM_BOOST_MAX) val = SUBHARM_BOOST_MAX;
+                subharm_config.boost_db = val;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.boost_db),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_MASK:
+            if (buffer->data_len >= 2) {
+                subharm_config.output_mask = (uint16_t)(vendor_rx_buf[0] | (vendor_rx_buf[1] << 8));
+                // Read live each packet like the psybass mask; no recompute.
+                uint16_t m = subharm_config.output_mask;
+                notify_param_write(offsetof(WireBulkParams, subharm.output_mask),
+                                   2, (const uint8_t *)&m);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_TOP:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_LEVEL_MIN) val = SUBHARM_LEVEL_MIN;
+                if (val > SUBHARM_LEVEL_MAX) val = SUBHARM_LEVEL_MAX;
+                subharm_config.top_db = val;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.top_db),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_SELECT:
+            if (buffer->data_len >= 1) {
+                uint8_t m = vendor_rx_buf[0];
+                if (m > SUBHARM_SELECT_MODE_MAX) m = SUBHARM_SELECT_MODE_MAX;
+                subharm_config.select_mode = m;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.select_mode), 1, &m);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_DEPTH:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_DEPTH_MIN) val = SUBHARM_DEPTH_MIN;
+                if (val > SUBHARM_DEPTH_MAX) val = SUBHARM_DEPTH_MAX;
+                subharm_config.select_depth = val;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.select_depth),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_HOLD:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_HOLD_MIN) val = SUBHARM_HOLD_MIN;
+                if (val > SUBHARM_HOLD_MAX) val = SUBHARM_HOLD_MAX;
+                subharm_config.select_hold_ms = val;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.select_hold_ms),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_CEILING:
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                if (val < SUBHARM_CEILING_MIN) val = SUBHARM_CEILING_MIN;
+                if (val > SUBHARM_CEILING_MAX) val = SUBHARM_CEILING_MAX;
+                subharm_config.ceiling_db = val;
+                subharm_update_pending = true;
+                notify_param_write(offsetof(WireBulkParams, subharm.ceiling_db),
+                                   sizeof(float), &val);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_LINK:
+            if (buffer->data_len >= 1) {
+                subharm_config.link_pairs = (vendor_rx_buf[0] != 0);
+                // Read live each packet like the mask; no recompute needed.
+                uint8_t v = subharm_config.link_pairs ? 1 : 0;
+                notify_param_write(offsetof(WireBulkParams, subharm.link_pairs), 1, &v);
+            }
+            break;
+
+        case REQ_SET_SUBHARM_SOLO:
+            // Monitoring only, so it has no wire offset and no notify: solo is
+            // never persisted and a saved configuration can never boot in it.
+            if (buffer->data_len >= 1) {
+                subharm_config.solo = (vendor_rx_buf[0] != 0);
+            }
+            break;
+
+        // Tube Preamp Command (one indexed setter for every parameter)
+        // Output Limiter (IN direction of the same opcode is in the GET switch)
+        case REQ_LIMITER:
+            // limiter_set_param() owns clamping, the pending flag and the
+            // per-output notifications.  Bad output or index is a no-op.
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                (void)limiter_set_param((uint8_t)(vendor_last_wValue >> 8),
+                                        (uint8_t)(vendor_last_wValue & 0xFF), val);
+            }
+            break;
+
+        case REQ_SET_TUBE_PARAM:
+            // tube_set_param() owns the clamping, the pending flag and every
+            // notify_param_write (a type row change emits several), so adding
+            // one here would double-notify.  Bad index is a silent no-op.
+            if (buffer->data_len >= 4) {
+                float val;
+                memcpy(&val, vendor_rx_buf, 4);
+                (void)tube_set_param((uint8_t)(vendor_last_wValue & 0xFF), val);
             }
             break;
 
@@ -1166,6 +1385,23 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
             break;
         }
 
+        case REQ_OUTPUT_LATENCY: {
+            // Payload: 1-byte option ID.  An unknown one is ignored (USB) or
+            // reported as ERROR (UART/I2C).  Deferred to the main loop, which owns
+            // the flash write and the output restart; re-sending the stored
+            // option is a no-op (no mute).
+            if (buffer->data_len < 1 || !output_latency_find(vendor_rx_buf[0])) {
+                handled = false;
+                break;
+            }
+            uint8_t id = vendor_rx_buf[0];
+            if (id == output_latency_requested() && !flash_set_output_latency_pending) break;
+            flash_set_output_latency_id = id;
+            __dmb();
+            flash_set_output_latency_pending = true;
+            break;
+        }
+
         case REQ_SET_OUTPUT_CONFIG_MODE: {
             // Set physical IO/output-config persistence mode (0 = independent,
             // 1 = with-preset).  Deferred to main loop — flash write in dir_flush().
@@ -1329,6 +1565,189 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
             break;
         }
 
+        case REQ_SET_CS_AUX_STATE:
+        case REQ_SET_CS_AUX_LEVEL: {
+            // wValue is an ordinary binding slot holding an aux component.
+            // Applied here, no flash, no dirty flag.  The notify carries the
+            // dispatch source so a bound control reads as GPIO and a host
+            // write echoes back as HOST_SET.
+            uint8_t slot = vendor_last_wValue & 0xFF;
+            bool is_level = (vendor_last_request == REQ_SET_CS_AUX_LEVEL);
+            if (slot >= CS_MAX_BINDINGS) {
+                cs_last_status = CS_STATUS_INVALID_AUX;
+                cs_last_slot = slot;
+                handled = false;
+                break;
+            }
+            if (buffer->data_len < (is_level ? 2u : 1u)) {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = slot;
+                handled = false;
+                break;
+            }
+            // A revert in progress refuses without touching cs_last_status,
+            // which keeps reporting the revert's PENDING.
+            if (control_surfaces_busy()) {
+                handled = false;
+                break;
+            }
+            uint8_t  before_st = control_surfaces_aux_state(slot);
+            uint16_t before_lv = control_surfaces_aux_level(slot);
+            bool ok;
+            if (is_level) {
+                uint16_t v = (uint16_t)vendor_rx_buf[0]
+                           | ((uint16_t)vendor_rx_buf[1] << 8);
+                ok = control_surfaces_set_aux_level(slot, v);
+            } else {
+                ok = control_surfaces_set_aux_state(slot, vendor_rx_buf[0] ? 1 : 0);
+            }
+            if (!ok) {
+                // Wrong component type: level only takes on a PWM aux slot.
+                cs_last_status = CS_STATUS_INVALID_AUX;
+                cs_last_slot = slot;
+                handled = false;
+                break;
+            }
+            uint8_t  st = control_surfaces_aux_state(slot);
+            uint16_t lv = control_surfaces_aux_level(slot);
+            // Unchanged writes stay silent, like notify_param_write: a pot
+            // quantises at half a percent and would otherwise double the traffic.
+            if (st != before_st || lv != before_lv)
+                notify_push_cs_aux(slot, st, lv, _dispatch_src);
+            break;
+        }
+
+        case REQ_SET_CS_GROUP: {
+            // Deferred to main loop, same single-deep handoff as the binding
+            // SET: apply re-validates every grouped binding, so it must not
+            // run in the USB control path.  Groups are tagged 0x40 | idx in
+            // cs_last_slot to keep them distinct from binding slots.
+            uint8_t slot = vendor_last_wValue & 0xFF;
+            if (slot >= CS_MAX_GROUPS) {
+                cs_last_status = CS_STATUS_INVALID_GROUP;
+                cs_last_slot = 0x40 | slot;
+            } else if (cs_set_group_pending) {
+                cs_last_status = CS_STATUS_BUSY;
+                cs_last_slot = 0x40 | slot;
+            } else if (buffer->data_len >= sizeof(CsGroup)) {
+                memcpy((void *)&cs_set_group_val, vendor_rx_buf, sizeof(CsGroup));
+                cs_set_group_slot = slot;
+                cs_last_status = CS_STATUS_PENDING;
+                cs_last_slot = 0x40 | slot;
+                __dmb();
+                cs_set_group_pending = true;
+            } else {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = 0x40 | slot;
+            }
+            break;
+        }
+
+        case REQ_SET_CS_MACRO: {
+            // Macro header (name + step_count) only; the steps arrive through
+            // REQ_SET_CS_MACRO_STEP, which owns a separate pending flag so a
+            // header and a step may be in flight at once.  Macros are tagged
+            // 0x60 | idx in cs_last_slot.
+            uint8_t slot = vendor_last_wValue & 0xFF;
+            if (slot >= CS_MAX_MACROS) {
+                cs_last_status = CS_STATUS_INVALID_MACRO;
+                cs_last_slot = 0x60 | slot;
+            } else if (cs_set_macro_hdr_pending) {
+                cs_last_status = CS_STATUS_BUSY;
+                cs_last_slot = 0x60 | slot;
+            } else if (buffer->data_len >= sizeof(CsMacroHeaderWire)) {
+                memcpy((void *)&cs_set_macro_hdr_val, vendor_rx_buf,
+                       sizeof(CsMacroHeaderWire));
+                cs_set_macro_hdr_slot = slot;
+                cs_last_status = CS_STATUS_PENDING;
+                cs_last_slot = 0x60 | slot;
+                __dmb();
+                cs_set_macro_hdr_pending = true;
+            } else {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = 0x60 | slot;
+            }
+            break;
+        }
+
+        case REQ_SET_CS_MACRO_STEP: {
+            // wValue packs (step << 8) | macro; both indices are range-checked
+            // here so the main-loop apply only ever sees addressable slots.
+            // BUSY is judged against this command's own pending flag, not the
+            // header's.
+            uint8_t slot = vendor_last_wValue & 0xFF;
+            uint8_t step = (vendor_last_wValue >> 8) & 0xFF;
+            if (slot >= CS_MAX_MACROS) {
+                cs_last_status = CS_STATUS_INVALID_MACRO;
+                cs_last_slot = 0x60 | slot;
+            } else if (step >= CS_MAX_MACRO_STEPS) {
+                cs_last_status = CS_STATUS_INVALID_STEP;
+                cs_last_slot = 0x60 | slot;
+            } else if (cs_set_macro_step_pending) {
+                cs_last_status = CS_STATUS_BUSY;
+                cs_last_slot = 0x60 | slot;
+            } else if (buffer->data_len >= sizeof(CsMacroStep)) {
+                memcpy((void *)&cs_set_macro_step_val, vendor_rx_buf,
+                       sizeof(CsMacroStep));
+                cs_set_macro_step_slot = slot;
+                cs_set_macro_step_idx = step;
+                cs_last_status = CS_STATUS_PENDING;
+                cs_last_slot = 0x60 | slot;
+                __dmb();
+                cs_set_macro_step_pending = true;
+            } else {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = 0x60 | slot;
+            }
+            break;
+        }
+
+        case REQ_SET_CS_DISPLAY_CFG: {
+            // Device-global, no slot index; the apply reconfigures the I2C
+            // instance and repaints, so it is deferred like the binding SET.
+            // Display SETs are tagged 0x50 in cs_last_slot (bare for the cfg).
+            if (cs_set_disp_cfg_pending) {
+                cs_last_status = CS_STATUS_BUSY;
+                cs_last_slot = 0x50;
+            } else if (buffer->data_len >= sizeof(CsDisplayCfg)) {
+                memcpy((void *)&cs_set_disp_cfg_val, vendor_rx_buf,
+                       sizeof(CsDisplayCfg));
+                cs_last_status = CS_STATUS_PENDING;
+                cs_last_slot = 0x50;
+                __dmb();
+                cs_set_disp_cfg_pending = true;
+            } else {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = 0x50;
+            }
+            break;
+        }
+
+        case REQ_SET_CS_DISPLAY_PAGE: {
+            // wValue = page slot; an all-zero record clears it.  Pages report
+            // as 0x50 | page, sharing the cfg's tag space.
+            uint8_t slot = vendor_last_wValue & 0xFF;
+            if (slot >= CS_MAX_DISPLAY_PAGES) {
+                cs_last_status = CS_STATUS_INVALID_PAGE;
+                cs_last_slot = 0x50 | slot;
+            } else if (cs_set_disp_page_pending) {
+                cs_last_status = CS_STATUS_BUSY;
+                cs_last_slot = 0x50 | slot;
+            } else if (buffer->data_len >= sizeof(CsDisplayPage)) {
+                memcpy((void *)&cs_set_disp_page_val, vendor_rx_buf,
+                       sizeof(CsDisplayPage));
+                cs_set_disp_page_slot = slot;
+                cs_last_status = CS_STATUS_PENDING;
+                cs_last_slot = 0x50 | slot;
+                __dmb();
+                cs_set_disp_page_pending = true;
+            } else {
+                cs_last_status = CS_STATUS_INVALID_VALUE;
+                cs_last_slot = 0x50 | slot;
+            }
+            break;
+        }
+
         case REQ_SET_CHANNEL_NAME: {
             // wValue = channel index, payload = 1-32 bytes of name
             uint8_t ch = vendor_last_wValue & 0xFF;
@@ -1440,6 +1859,14 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
             }
             break;
 
+        case REQ_RTA_SET_CONFIG:
+            // rta_set_config validates version, length, tap, order
+            // and mask; STALL on reject so external transports see ERROR.
+            if (!rta_set_config(vendor_rx_buf, buffer->data_len, _dispatch_src)) {
+                handled = false;
+            }
+            break;
+
         // ---- Stereo upmixer (RP2350 only) ----
         case REQ_UPMIX_SET_CONFIG:
 #if !PICO_RP2350
@@ -1468,6 +1895,7 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
                 upmix_config.decorr_pct         = pkt.decorr_pct;
                 upmix_config.presence_db        = upmix_presence_decode(pkt.presence_q1);
                 upmix_update_pending = true;
+                upmix_notify_config();
             }
 #endif
             break;
@@ -1508,6 +1936,7 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
                     case UPMIX_PARAM_PRESENCE:      upmix_config.presence_db = v; break;
                 }
                 upmix_update_pending = true;
+                upmix_notify_config();
             }
 #endif
             break;
@@ -1542,7 +1971,9 @@ static bool vendor_handle_set_data(tusb_control_request_t const *req) {
 // stays zero-copy.  USB tolerates stack buffers up to 64 bytes because
 // tud_control_xfer copies one EP0 transaction's worth synchronously;
 // anything larger must be static (today only the bulk buffer is).
-static uint8_t _ext_resp_copy[64];
+// Sized for the largest non-bulk GET (the 132-byte CsMacro); anything
+// bigger must go through the bulk buffer path.
+static uint8_t _ext_resp_copy[sizeof(CsMacro)];
 static void vendor_send_response(const void *data, uint16_t len) {
     if (_active_source == CTRL_SOURCE_USB) {
         tud_control_xfer(_vendor_rhport, _vendor_current_req, (void *)data, len);
@@ -1572,7 +2003,11 @@ static inline void usb_start_tiny_control_in_transfer(uint32_t val, uint16_t len
 // VENDOR GET DISPATCH
 // ----------------------------------------------------------------------------
 
-static bool vendor_handle_get(tusb_control_request_t const *req) {
+static inline uint16_t frames_to_us(uint32_t frames, uint32_t fs) {
+    return (uint16_t)(((uint64_t)frames * 1000000u + fs / 2u) / fs);
+}
+
+static bool vendor_handle_get_body(tusb_control_request_t const *req) {
     // Shim to let legacy case bodies reference `setup->...`.
     tusb_control_request_t const *setup = req;
     (void)setup;
@@ -1586,6 +2021,10 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
     {
         // Device -> Host (GET requests)
         static uint8_t resp_buf[64];
+        // RTA staging: RtaBandFrame (82 B) does not fit resp_buf, and the
+        // caps band-centre chunk is 64 B.  Static, so USB sends from it.
+        static uint8_t rta_resp_buf[sizeof(RtaBandFrame)];
+        _Static_assert(sizeof(rta_resp_buf) >= 64, "RTA caps chunk staging");
 
         switch (setup->bRequest) {
             case REQ_GET_PREAMP: {
@@ -1653,24 +2092,19 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 return true;
             }
 
-            case REQ_GET_CHANNEL_GAIN: {
-                uint8_t ch = (uint8_t)setup->wValue;
-                if (ch < 3) {
-                    memcpy(resp_buf, (void*)&channel_gain_db[ch], 4);
-                    vendor_send_response(resp_buf, 4);
-                    return true;
-                }
-                return false;
+            case REQ_GET_INPUT_SOURCE_NAME: {
+                if (setup->wValue > 0xFF ||
+                    !input_source_name_get((uint8_t)setup->wValue, (char *)resp_buf))
+                    return false;
+                vendor_send_response(resp_buf, INPUT_SOURCE_NAME_LEN);
+                return true;
             }
 
-            case REQ_GET_CHANNEL_MUTE: {
-                uint8_t ch = (uint8_t)setup->wValue;
-                if (ch < 3) {
-                    resp_buf[0] = channel_mute[ch] ? 1 : 0;
-                    vendor_send_response(resp_buf, 1);
-                    return true;
-                }
-                return false;
+            case REQ_GET_DEVICE_NAME: {
+                if (setup->wValue != 0) return false;
+                device_name_get((char *)resp_buf);
+                vendor_send_response(resp_buf, DEVICE_NAME_LEN);
+                return true;
             }
 
             case REQ_GET_LOUDNESS: {
@@ -1781,6 +2215,158 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 return true;
             }
 
+            // Subharmonic Synthesizer GET commands
+            case REQ_GET_SUBHARM: {
+                resp_buf[0] = subharm_config.enabled ? 1 : 0;
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_LOW:
+            case REQ_GET_SUBHARM_HIGH:
+            case REQ_GET_SUBHARM_BOOST: {
+                float val = (setup->bRequest == REQ_GET_SUBHARM_LOW)  ? subharm_config.low_db
+                          : (setup->bRequest == REQ_GET_SUBHARM_HIGH) ? subharm_config.high_db
+                                                                      : subharm_config.boost_db;
+                memcpy(resp_buf, &val, 4);
+                vendor_send_response(resp_buf, 4);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_MASK: {
+                uint16_t m = subharm_config.output_mask;
+                resp_buf[0] = (uint8_t)(m & 0xFF);
+                resp_buf[1] = (uint8_t)((m >> 8) & 0xFF);
+                vendor_send_response(resp_buf, 2);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_HEADROOM: {
+                // Computed from the live config on request (no cached value to
+                // race the main-loop recompute after a SET).
+                SubharmConfig cfg = subharm_config;
+                float val = subharm_headroom_db(&cfg);
+                memcpy(resp_buf, &val, 4);
+                vendor_send_response(resp_buf, 4);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_TOP:
+            case REQ_GET_SUBHARM_DEPTH:
+            case REQ_GET_SUBHARM_HOLD:
+            case REQ_GET_SUBHARM_CEILING: {
+                float val = (setup->bRequest == REQ_GET_SUBHARM_TOP)   ? subharm_config.top_db
+                          : (setup->bRequest == REQ_GET_SUBHARM_DEPTH) ? subharm_config.select_depth
+                          : (setup->bRequest == REQ_GET_SUBHARM_HOLD)  ? subharm_config.select_hold_ms
+                                                                       : subharm_config.ceiling_db;
+                memcpy(resp_buf, &val, 4);
+                vendor_send_response(resp_buf, 4);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_SELECT: {
+                resp_buf[0] = subharm_config.select_mode;
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_LINK: {
+                resp_buf[0] = subharm_config.link_pairs ? 1 : 0;
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_SOLO: {
+                resp_buf[0] = subharm_config.solo ? 1 : 0;
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_GET_SUBHARM_METER: {
+                // Same 0..32767 scale as SystemStatusPacket.peaks, so a host
+                // can drive one meter widget from either source.
+                for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
+                    uint16_t m = subharm_meter_u16(k);
+                    resp_buf[2 * k]     = (uint8_t)(m & 0xFF);
+                    resp_buf[2 * k + 1] = (uint8_t)((m >> 8) & 0xFF);
+                }
+                vendor_send_response(resp_buf, 2 * NUM_OUTPUT_CHANNELS);
+                return true;
+            }
+
+            case REQ_OUTPUT_LATENCY: {
+                uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
+                if (setup->wValue == OUTPUT_LATENCY_GET_STATUS) {
+                    OutputLatencyStatus st = {0};
+                    st.requested_id  = output_latency_requested();
+                    st.effective_id  = output_latency_effective();
+                    st.effective_us  = frames_to_us(output_ring_target_frames, fs);
+                    st.target_frames = (uint16_t)output_ring_target_frames;
+                    st.batch_frames  = (uint16_t)input_batch_frames;
+                    st.pending       = flash_set_output_latency_pending ? 1 : 0;
+                    st.option_count  = output_latency_option_count;
+                    memcpy(resp_buf, &st, sizeof(st));
+                    vendor_send_response(resp_buf, sizeof(st));
+                    return true;
+                }
+                if (setup->wValue == OUTPUT_LATENCY_GET_OPTIONS) {
+                    OutputLatencyOptionWire *w = (OutputLatencyOptionWire *)resp_buf;
+                    for (uint8_t i = 0; i < output_latency_option_count; i++) {
+                        const OutputLatencyOption *o = &output_latency_options[i];
+                        const OutputLatencyOption *run = output_latency_resolve(o->id, active_input_source);
+                        OutputLatencyOptionWire e = {
+                            .id = o->id,
+                            .flags = (uint8_t)(o->flags | (run == o ? OUTPUT_LATENCY_WIRE_AVAILABLE : 0)),
+                            .latency_us = o->latency_us,
+                            .batch_us = o->batch_us,
+                            .effective_us = frames_to_us(output_latency_target_frames(run, fs), fs),
+                        };
+                        memcpy(&w[i], &e, sizeof(e));
+                    }
+                    vendor_send_response(resp_buf, output_latency_option_count * sizeof(*w));
+                    return true;
+                }
+                return false;
+            }
+
+            // Tube Preamp GET commands
+            case REQ_LIMITER: {
+                uint8_t index = (uint8_t)(setup->wValue & 0xFF);
+                if (index == LIMITER_GET_METER) {
+                    for (uint8_t k = 0; k < NUM_OUTPUT_CHANNELS; k++) {
+                        uint16_t m = limiter_meter_centidb(k);
+                        resp_buf[2 * k]     = (uint8_t)(m & 0xFF);
+                        resp_buf[2 * k + 1] = (uint8_t)(m >> 8);
+                    }
+                    vendor_send_response(resp_buf, 2 * NUM_OUTPUT_CHANNELS);
+                    return true;
+                }
+                if (index == LIMITER_GET_STATUS) {
+                    resp_buf[0] = limiter_is_engaged() ? 1 : 0;
+                    resp_buf[1] = LIMITER_DELAY;
+                    resp_buf[2] = LIMITER_BLOCK;
+                    resp_buf[3] = NUM_OUTPUT_CHANNELS;
+                    vendor_send_response(resp_buf, 4);
+                    return true;
+                }
+                // Unknown output or index STALLs, so index 0x81 feature-detects.
+                float v;
+                if (!limiter_get_param((uint8_t)(setup->wValue >> 8), index, &v)) return false;
+                memcpy(resp_buf, &v, 4);
+                vendor_send_response(resp_buf, 4);
+                return true;
+            }
+
+            case REQ_GET_TUBE_PARAM: {
+                // wValue low byte = index; an unknown one STALLs so a host can
+                // feature-detect the module from index 0 alone.
+                float v;
+                if (!tube_get_param((uint8_t)(setup->wValue & 0xFF), &v)) return false;
+                memcpy(resp_buf, &v, 4);
+                vendor_send_response(resp_buf, 4);
+                return true;
+            }
+
             // Volume Leveller GET commands
             case REQ_GET_LEVELLER_ENABLE: {
                 resp_buf[0] = leveller_config.enabled ? 1 : 0;
@@ -1873,7 +2459,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     case 4: resp = pdm_ring_underruns; break;
                     case 5: resp = pdm_dma_overruns; break;
                     case 6: resp = pdm_dma_underruns; break;
-                    case 7: resp = spdif_overruns; break;
+                    case 7: resp = 0; break;  // Retired (producer-pool take failures); kept for the wire
                     case 8: resp = spdif_underruns; break;
                     case 10: resp = usb_audio_packets; break;
                     case 11: resp = usb_audio_alt_set; break;
@@ -1889,9 +2475,33 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     case 21: resp = audio_spdif_get_dma_starvations_instance(3); break;  // SPDIF instance 3
                     case 22: resp = usb_audio_ring_overrun_count(); break;  // USB audio ring overruns
                     case 23: resp = active_input_channel_count(); break;  // live active input count (source-aware: USB/I2S/SPDIF)
+                    case 26: { extern volatile int overruns; resp = (uint32_t)overruns; break; }  // output ring underrun episodes
+                    case 27: resp = output_ring_drops; break;         // blocks refused by ring admission
+                    case 28: resp = output_ring_min_prewrite; break;  // lowest pre-write ring fill, frames
+                    case 29: resp = input_delivery_worst_gap_us; break;  // worst input delivery gap, us
+                    case 30: resp = usb_audio_worst_packet_gap_us; break;  // worst USB packet gap, us
+                    case 31: resp = bg_over_budget_count; break;  // background steps over budget
+                    case 32: resp = spdif_input_measured_rate_mhz(); break;  // S/PDIF input rate, mHz (0 = none)
+                    case 33: {  // soft VCXO trim, ppm x100, signed
+                        float p = soft_vcxo_current_ppm() * 100.0f;
+                        resp = (uint32_t)(int32_t)(p + (p >= 0.0f ? 0.5f : -0.5f));
+                        break;
+                    }
+#ifdef DSPI_LOOP_PROF
+                    default:
+                        if (setup->wValue >= LOOP_PROF_BG_PACE_BASE &&
+                            setup->wValue < LOOP_PROF_BG_PACE_BASE + 0x100u) {
+                            uint16_t n = (uint16_t)(setup->wValue - LOOP_PROF_BG_PACE_BASE);
+                            bg_test_pace = n ? n : 1;
+                            resp = bg_test_pace;
+                        } else {
+                            resp = loop_prof_take(setup->wValue);
+                        }
+                        break;
+#endif
 #ifdef DSPI_LOOPBACK
-                    // Capture-glitch counters; absent from release builds, so
-                    // 24/25 STALL there and the host treats them as optional.
+                    // Capture-glitch counters; absent from release builds, where
+                    // 24/25 read 0 (no case) and the host treats them as optional.
                     case 24: resp = loopback_get_overflow_count(); break;
                     case 25: resp = loopback_get_underrun_count(); break;
 #endif
@@ -2108,7 +2718,8 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
 
                 if (out_idx >= NUM_PIN_OUTPUTS) {
                     status = PIN_CONFIG_INVALID_OUTPUT;
-                } else if (!is_valid_gpio_pin(new_pin)) {
+                } else if (!PIN_VALID_FOR(out_idx < NUM_SPDIF_INSTANCES ? DSPI_PIN_FN_OUTPUT : DSPI_PIN_FN_PDM,
+                                          new_pin)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 } else if (is_pin_in_use(new_pin, out_idx)) {
                     status = PIN_CONFIG_PIN_IN_USE;
@@ -2127,7 +2738,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     status = PIN_CONFIG_SUCCESS;
                 } else {
                     // PDM output (out_idx == 4): must be disabled first
-                    if (pdm_enabled || core1_mode == CORE1_MODE_PDM) {
+                    if (pdm_enabled || core1_mode == CORE1_MODE_PDM || pdm_hw_is_active()) {
                         status = PIN_CONFIG_OUTPUT_ACTIVE;
                     } else {
                         pdm_change_pin(new_pin);
@@ -2168,10 +2779,29 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
 #if PICO_RP2350
                 resp_buf[0] = PLATFORM_RP2350;
 #endif
-                resp_buf[1] = (uint8_t)(FW_VERSION_BCD >> 8);    // major
-                resp_buf[2] = (uint8_t)(FW_VERSION_BCD & 0xFF);  // minor.patch BCD
+                resp_buf[1] = (uint8_t)(FW_VERSION_PACKED >> 8);    // major
+                resp_buf[2] = (uint8_t)(FW_VERSION_PACKED & 0xFF);  // legacy (minor << 4) | patch, each caps at 15
                 resp_buf[3] = NUM_OUTPUT_CHANNELS;
-                vendor_send_response(resp_buf, 4);
+                // Full-width minor/patch for hosts requesting >= 6 bytes; the
+                // transfer clamps to wLength, so 4-byte readers are unaffected.
+                resp_buf[4] = FW_VERSION_MINOR;
+                resp_buf[5] = FW_VERSION_PATCH;
+                // Pre-release ordinal (0 = final).  Betas share a patch number,
+                // so a host reading only 6 bytes cannot tell two of them apart.
+                resp_buf[6] = FW_VERSION_BETA;
+                vendor_send_response(resp_buf, 7);
+                return true;
+            }
+
+            case REQ_GET_BUILD_INFO: {
+                // Provenance for humans and bench tools: [0..47] git describe
+                // --always --dirty, [48..59] build date YYYY-MM-DD, [60..63]
+                // reserved zero. ASCII, NUL padded. Nothing may gate on it
+                // (see Documentation/Features/firmware_versioning_spec.md).
+                memset(resp_buf, 0, 64);
+                strncpy((char *)resp_buf, BUILD_GIT_DESCRIBE, 47);
+                strncpy((char *)resp_buf + 48, BUILD_DATE, 11);
+                vendor_send_response(resp_buf, 64);
                 return true;
             }
 
@@ -2434,6 +3064,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 }
                 if (setup->wValue == 1 || setup->wValue == 0) {
                     uint8_t rc = control_surfaces_ir_learn_control(setup->wValue == 1 ? 1 : 0);
+                    if (rc == CS_STATUS_BUSY) return false;   // revert running; status untouched
                     if (rc == CS_STATUS_NO_IR) {
                         // No live IR component to learn on; stall and report.
                         cs_last_status = CS_STATUS_NO_IR;
@@ -2481,6 +3112,129 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 resp_buf[0] = 1;
                 vendor_send_response(resp_buf, 1);
                 return true;
+            }
+
+            case REQ_GET_CS_AUX_STATE: {
+                // wValue = binding slot: 1 state byte.  0xFFFF: 16 state bytes
+                // then 16 little-endian 8.8 levels (48 bytes), one read for a
+                // host's initial sync; slots without an UP aux output read zero.
+                if (setup->wValue == 0xFFFF) {
+                    for (uint8_t i = 0; i < CS_MAX_BINDINGS; i++) {
+                        uint16_t lv = control_surfaces_aux_level(i);
+                        resp_buf[i] = control_surfaces_aux_state(i);
+                        resp_buf[CS_MAX_BINDINGS + 2 * i]     = (uint8_t)(lv & 0xFF);
+                        resp_buf[CS_MAX_BINDINGS + 2 * i + 1] = (uint8_t)(lv >> 8);
+                    }
+                    vendor_send_response(resp_buf, 3 * CS_MAX_BINDINGS);
+                    return true;
+                }
+                if (setup->wValue >= CS_MAX_BINDINGS ||
+                    !control_surfaces_aux_up((uint8_t)setup->wValue))
+                    return false;
+                resp_buf[0] = control_surfaces_aux_state((uint8_t)setup->wValue);
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_GET_CS_AUX_LEVEL: {
+                // wValue = binding slot; 8.8 percent, zero on an on/off aux.
+                if (setup->wValue >= CS_MAX_BINDINGS ||
+                    !control_surfaces_aux_up((uint8_t)setup->wValue))
+                    return false;
+                uint16_t lv = control_surfaces_aux_level((uint8_t)setup->wValue);
+                resp_buf[0] = (uint8_t)(lv & 0xFF);
+                resp_buf[1] = (uint8_t)(lv >> 8);
+                vendor_send_response(resp_buf, 2);
+                return true;
+            }
+
+            case REQ_GET_CS_GROUP: {
+                // wValue = group index; returns the live 40-byte record.
+                if (setup->wValue >= CS_MAX_GROUPS) return false;
+                const CsGroup *g = control_surfaces_get_group((uint8_t)setup->wValue);
+                if (g == NULL) return false;
+                vendor_send_response(g, sizeof(CsGroup));
+                return true;
+            }
+
+            case REQ_GET_CS_MACRO: {
+                // wValue = macro index; returns the whole live 132-byte
+                // macro.  _ext_resp_copy is sized to fit it, so UART/I2C
+                // readers get the full record like USB does.
+                if (setup->wValue >= CS_MAX_MACROS) return false;
+                const CsMacro *m = control_surfaces_get_macro((uint8_t)setup->wValue);
+                if (m == NULL) return false;
+                vendor_send_response(m, sizeof(CsMacro));
+                return true;
+            }
+
+            case REQ_GET_CS_EXT_STATUS: {
+                // 24-byte group/macro companion to REQ_GET_CS_STATUS: table
+                // limits, per-slot validity, and the running macro.
+                CsExtStatusPacket pkt;
+                control_surfaces_get_ext_status(&pkt);
+                vendor_send_response(&pkt, sizeof(pkt));
+                return true;
+            }
+
+            case REQ_GET_CS_DISPLAY_CFG: {
+                // Limits header then the live 12-byte config, so a host learns
+                // the page-table size and model enum span in one read.
+                uint8_t buf[4 + sizeof(CsDisplayCfg)];
+                buf[0] = CS_MAX_DISPLAY_PAGES;
+                buf[1] = CS_DISP_MODEL_COUNT;
+                buf[2] = 0;
+                buf[3] = 0;
+                memcpy(&buf[4], &control_surfaces_display_flash()->cfg,
+                       sizeof(CsDisplayCfg));
+                vendor_send_response(buf, sizeof(buf));
+                return true;
+            }
+
+            case REQ_GET_CS_DISPLAY_PAGE: {
+                // wValue = page slot; returns the live 4-byte record (all-zero
+                // when the slot is empty).
+                if (setup->wValue >= CS_MAX_DISPLAY_PAGES) return false;
+                const CsDisplayPage *p =
+                    control_surfaces_get_display_page((uint8_t)setup->wValue);
+                if (p == NULL) return false;
+                vendor_send_response(p, sizeof(CsDisplayPage));
+                return true;
+            }
+
+            case REQ_GET_CS_DISPLAY_STATUS: {
+                // 8-byte display companion to REQ_GET_CS_STATUS: link state,
+                // shown page, live model, and the cumulative I2C NAK count.
+                CsDisplayStatus st;
+                control_surfaces_get_display_status(&st);
+                vendor_send_response(&st, sizeof(st));
+                return true;
+            }
+
+            case REQ_CS_MACRO_FIRE: {
+                // GET-style action: wValue = macro fires it, 0xFFFF cancels
+                // the running one.  Every dispatch transport runs on the core0
+                // main loop, so the sequencer calls are safe here.
+                if (setup->wValue == 0xFFFF) {
+                    control_surfaces_macro_cancel();
+                    resp_buf[0] = 1;
+                    vendor_send_response(resp_buf, 1);
+                    return true;
+                }
+                if (setup->wValue < CS_MAX_MACROS) {
+                    uint8_t rc = control_surfaces_macro_fire((uint8_t)setup->wValue);
+                    if (rc == CS_STATUS_BUSY) return false;   // revert running; status untouched
+                    if (rc != PIN_CONFIG_SUCCESS) {
+                        // Stall and leave the reason for REQ_GET_CS_STATUS.
+                        cs_last_status = rc;
+                        cs_last_slot = 0x60 | (uint8_t)setup->wValue;
+                        return false;
+                    }
+                    resp_buf[0] = 1;
+                    vendor_send_response(resp_buf, 1);
+                    return true;
+                }
+                return false;
             }
 
             case REQ_GET_ALL_PARAMS_CHUNK: {
@@ -2558,6 +3312,14 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     pkt.spdif[i].consumer_fill_pct = (uint8_t)(cons_fill * 100 / consumer_capacity);
                     pkt.spdif[i].consumer_min_fill_pct = spdif_consumer_min_fill_pct[i];
                     pkt.spdif[i].consumer_max_fill_pct = spdif_consumer_max_fill_pct[i];
+                    // Sample-granular fill in 0.01% units of the 16-bucket
+                    // (768-frame) scale; can exceed 100% (ring holds more).
+                    uint32_t fill_frames;
+                    if (get_slot_consumer_fill_frames(i, &fill_frames)) {
+                        uint32_t centi = fill_frames * 10000u / 768u;
+                        pkt.spdif[i].fill_centi_pct = (centi > 65535u) ? 65535u
+                                                                       : (uint16_t)centi;
+                    }
                 }
 
                 if (pdm_enabled) {
@@ -2632,10 +3394,9 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
             case REQ_SET_OUTPUT_TYPE: {
                 // wValue = (new_type << 8) | slot_index
                 //
-                // Type switching is DEFERRED to the main loop because it involves
-                // heap allocation (consumer pool creation) which cannot safely run
-                // in USB ISR context (malloc uses a spin lock that can deadlock if
-                // the main loop is also in malloc).
+                // Type switching is DEFERRED to the main loop: it needs the muted
+                // pipeline-reset bracket, which waits on the fade and the DAC
+                // mute and must not block a control request.
                 //
                 uint8_t slot = setup->wValue & 0xFF;
                 uint8_t new_type = (setup->wValue >> 8) & 0xFF;
@@ -2695,7 +3456,8 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
 
                 if (role > 1) {
                     status = PIN_CONFIG_INVALID_OUTPUT;
-                } else if (!is_valid_gpio_pin(new_pin) || !is_valid_gpio_pin(new_pin + 1)) {
+                } else if (!PIN_VALID_FOR(role ? DSPI_PIN_FN_I2S_CLK_SLAVE : DSPI_PIN_FN_I2S_CLK, new_pin) ||
+                           !PIN_VALID_FOR(role ? DSPI_PIN_FN_I2S_CLK_SLAVE : DSPI_PIN_FN_I2S_CLK, new_pin + 1)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 } else if (new_pin == (role ? i2s_bck_pin_slave : i2s_bck_pin)) {
                     status = PIN_CONFIG_SUCCESS;  // No-op
@@ -2835,7 +3597,12 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
 
             case REQ_SET_MCK_ENABLE: {
                 bool enable = (setup->wValue != 0);
-                if (enable && !i2s_mck_enabled) {
+                uint8_t status = PIN_CONFIG_SUCCESS;
+                // MCK claims its pin only while enabled, so another function may
+                // have taken it in the meantime; enabling would then contend.
+                if (enable && !i2s_mck_enabled && is_pin_in_use(i2s_mck_pin, 0xFF)) {
+                    status = PIN_CONFIG_PIN_IN_USE;
+                } else if (enable && !i2s_mck_enabled) {
                     // Order matters: divider must be loaded *before* the
                     // GPOUTn block is enabled so the DAC sees a valid clock
                     // on the first cycle.  Reversing the order would briefly
@@ -2850,8 +3617,9 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     i2s_mck_enabled = false;
                 }
                 uint8_t v = i2s_mck_enabled ? 1 : 0;
-                notify_param_write(offsetof(WireBulkParams, i2s_config.mck_enabled), 1, &v);
-                resp_buf[0] = PIN_CONFIG_SUCCESS;
+                if (status == PIN_CONFIG_SUCCESS)
+                    notify_param_write(offsetof(WireBulkParams, i2s_config.mck_enabled), 1, &v);
+                resp_buf[0] = status;
                 vendor_send_response(resp_buf, 1);
                 return true;
             }
@@ -2866,7 +3634,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 uint8_t new_pin = (uint8_t)setup->wValue;
                 uint8_t status;
                 if (new_pin == PIN_RESET_TO_DEFAULT) new_pin = PICO_I2S_MCK_PIN;
-                if (!is_valid_gpio_pin(new_pin)) {
+                if (!PIN_VALID_FOR(DSPI_PIN_FN_MCK, new_pin)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 }
                 // GPOUT-capability check: MCK is now driven by hardware
@@ -2952,7 +3720,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     // Enabling from disabled: validate the configured ADAT pin.
                     // ADAT is not yet config-enabled, so it never blocks itself.
                     uint8_t pin = adat_output_pin();
-                    if (!is_valid_gpio_pin(pin)) {
+                    if (!PIN_VALID_FOR(DSPI_PIN_FN_ADAT_OUT, pin)) {
                         status = PIN_CONFIG_INVALID_PIN;
                     } else if (is_pin_in_use(pin, 0xFF)) {
                         status = PIN_CONFIG_PIN_IN_USE;
@@ -2995,7 +3763,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 // convention is a persistence-layer migration artifact, not a
                 // wire semantic here).
                 if (pin == PIN_RESET_TO_DEFAULT) pin = PICO_ADAT_PIN;
-                if (!is_valid_gpio_pin(pin)) {
+                if (!PIN_VALID_FOR(DSPI_PIN_FN_ADAT_OUT, pin)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 } else if (pin == adat_output_pin()) {
                     status = PIN_CONFIG_SUCCESS;  // No-op
@@ -3082,7 +3850,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     new_pin = spdif_rx_pin_default_for_index(index);
                 if (index >= SPDIF_RX_NUM_INPUTS) {
                     status = PIN_CONFIG_INVALID_OUTPUT;   // no such SPDIF input
-                } else if (!is_valid_gpio_pin(new_pin)) {
+                } else if (!PIN_VALID_FOR(DSPI_PIN_FN_SPDIF_RX, new_pin)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 } else if (new_pin == spdif_rx_pin_for_index(index)) {
                     status = PIN_CONFIG_SUCCESS;  // No-op
@@ -3207,9 +3975,13 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     // sharing the ADAT TX pin is the supported loopback
                     // self-test; ADAT input is not yet enabled, never self-blocks.
                     uint8_t pin = adat_input_pin;
-                    if (pin == 0xFF || !is_valid_gpio_pin(pin)) {
+                    if (pin == 0xFF || !PIN_VALID_FOR(DSPI_PIN_FN_ADAT_IN, pin)) {
                         status = PIN_CONFIG_INVALID_PIN;
-                    } else if (pin != adat_output_pin() && is_pin_in_use(pin, 0xFF)) {
+                    } else if (pin != adat_output_pin() && is_pin_in_use(pin, 0xFF)
+#ifdef DSPI_PLATFORM_PINS
+                               && pin != spdif_rx_pin     // shared receiver pin (adat_input_pin_acceptable())
+#endif
+                               ) {
                         status = PIN_CONFIG_PIN_IN_USE;
                     } else {
                         adat_input_enabled = 1;
@@ -3264,11 +4036,15 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                         adat_input_pin = 0xFF;
                         status = PIN_CONFIG_SUCCESS;
                     }
-                } else if (!is_valid_gpio_pin(pin)) {
+                } else if (!PIN_VALID_FOR(DSPI_PIN_FN_ADAT_IN, pin)) {
                     status = PIN_CONFIG_INVALID_PIN;
                 } else if (pin == adat_input_pin) {
                     status = PIN_CONFIG_SUCCESS;  // No-op
-                } else if (pin != adat_output_pin() && is_pin_in_use(pin, 0xFF)) {
+                } else if (pin != adat_output_pin() && is_pin_in_use(pin, 0xFF)
+#ifdef DSPI_PLATFORM_PINS
+                           && pin != spdif_rx_pin     // shared receiver pin (adat_input_pin_acceptable())
+#endif
+                           ) {
                     // New pin differs from the current ADAT input pin, so it
                     // never self-blocks; the TX-pin exception allows loopback.
                     status = PIN_CONFIG_PIN_IN_USE;
@@ -3360,9 +4136,11 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                     status = PIN_CONFIG_INVALID_OUTPUT;   // no such stereo pair
                 } else if (new_pin == i2s_rx_pin[pair]) {
                     status = PIN_CONFIG_SUCCESS;  // No-op
-                } else if ((status = check_i2s_rx_pin(new_pin, pair)) != PIN_CONFIG_SUCCESS) {
-                    // check_i2s_rx_pin set status (invalid GPIO, clock pin,
-                    // peripheral clash, or another pair's pin) — reject.
+                } else if ((status = check_i2s_rx_pin(new_pin, pair,
+                                                      (uint8_t)(i2s_input_channels / 2)))
+                           != PIN_CONFIG_SUCCESS) {
+                    // Invalid GPIO, clock pin, peripheral clash, or an active
+                    // pair's pin.  An inactive pair's parked pin does not block.
                 } else {
                     i2s_rx_pin[pair] = new_pin;
                     if (active_input_source == INPUT_SOURCE_I2S) {
@@ -3408,18 +4186,14 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 } else if (count / 2 > I2S_RX_MAX_PAIRS) {
                     status = PIN_CONFIG_INVALID_OUTPUT;     // more pairs than this part supports
                 } else {
-                    // When RAISING the count, every newly-activated pair's data
-                    // pin must pass the full I2S RX check (valid GPIO; not a
-                    // clock pin even though I2S may be inactive right now; no
-                    // peripheral or cross-pair clash).  Inactive pairs don't
-                    // reserve their pins, so a pin a pair was parked on may have
-                    // been taken since; reject rather than bring two SMs up on
-                    // one GPIO.  Lowering the count skips this (loop is empty).
+                    // Raising the count: each newly active pair's parked pin may
+                    // have been taken since, or may match another pair being
+                    // activated, so check it against the NEW pair count.
                     status = PIN_CONFIG_SUCCESS;
                     uint8_t old_pairs = (uint8_t)(i2s_input_channels / 2);
                     uint8_t new_pairs = (uint8_t)(count / 2);
                     for (uint8_t p = old_pairs; p < new_pairs && status == PIN_CONFIG_SUCCESS; p++)
-                        status = check_i2s_rx_pin(i2s_rx_pin[p], p);
+                        status = check_i2s_rx_pin(i2s_rx_pin[p], p, new_pairs);
                     if (status == PIN_CONFIG_SUCCESS && count != i2s_input_channels) {
                         i2s_input_channels = count;
                         if (active_input_source == INPUT_SOURCE_I2S) {
@@ -3463,6 +4237,26 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 uint8_t ch_status[24];
                 spdif_input_get_channel_status(ch_status);
                 vendor_send_response(ch_status, 24);
+                return true;
+            }
+
+            case REQ_GET_CLOCK_DIAG: {
+#if DSPI_CLOCK_DIAG
+                // Static so it outlives the EP0 transfer.  A transport whose
+                // response buffer cannot hold the packet gets zero bytes
+                // rather than a silently truncated snapshot.
+                static ClockDiagPacket diag;
+                if (_active_source != CTRL_SOURCE_USB &&
+                    sizeof(diag) > sizeof(_ext_resp_copy)) {
+                    vendor_send_response(NULL, 0);
+                } else {
+                    clock_diag_get_snapshot(&diag);
+                    vendor_send_response(&diag, sizeof(diag));
+                }
+#else
+                // Compiled out in release builds: zero-length, not a stall.
+                vendor_send_response(NULL, 0);
+#endif
                 return true;
             }
 
@@ -3544,20 +4338,7 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 vendor_send_response(resp_buf, 44);
 #else
                 UpmixConfigPacket pkt;
-                pkt.enabled       = upmix_config.enabled ? 1 : 0;
-                pkt.center_mode   = upmix_config.center_mode;
-                pkt.surround_mode = upmix_config.surround_mode;
-                pkt.presence_q1   = upmix_presence_encode(upmix_config.presence_db);
-                pkt.strength_pct       = upmix_config.strength_pct;
-                pkt.center_width_pct   = upmix_config.center_width_pct;
-                pkt.corr_threshold_pct = upmix_config.corr_threshold_pct;
-                pkt.attack_ms          = upmix_config.attack_ms;
-                pkt.release_ms         = upmix_config.release_ms;
-                pkt.detector_hpf_hz    = upmix_config.detector_hpf_hz;
-                pkt.surround_delay_ms  = upmix_config.surround_delay_ms;
-                pkt.surround_hpf_hz    = upmix_config.surround_hpf_hz;
-                pkt.surround_lpf_hz    = upmix_config.surround_lpf_hz;
-                pkt.decorr_pct         = upmix_config.decorr_pct;
+                upmix_config_to_packet(&pkt);
                 memcpy(resp_buf, &pkt, sizeof(pkt));
                 vendor_send_response(resp_buf, sizeof(pkt));
 #endif
@@ -3637,6 +4418,109 @@ static bool vendor_handle_get(tusb_control_request_t const *req) {
                 vendor_send_response(resp_buf, 1);
                 return true;
             }
+
+            // ---- Spectrum analyser (RTA / FFT), 0x08-0x0F ----
+            // Responses are staged in rta_resp_buf because RtaBandFrame is
+            // 82 bytes, past the 64-byte resp_buf above.
+            case REQ_RTA_GET_CONFIG: {
+                RtaConfig cfg;
+                rta_get_config(&cfg);
+                memcpy(rta_resp_buf, &cfg, sizeof(cfg));
+                vendor_send_response(rta_resp_buf, sizeof(cfg));
+                return true;
+            }
+
+            case REQ_RTA_GET_CAPS: {
+                // wValue 0 = the caps header; 1.. = band-centre table chunks.
+                if (setup->wValue == 0) {
+                    RtaCaps caps;
+                    rta_get_caps(&caps);
+                    memcpy(rta_resp_buf, &caps, sizeof(caps));
+                    vendor_send_response(rta_resp_buf, sizeof(caps));
+                    return true;
+                }
+                // Reject a set high byte instead of aliasing it to a chunk.
+                if (setup->wValue > 0xFF) return false;
+                uint16_t n = rta_get_caps_centres((uint8_t)setup->wValue,
+                                                  rta_resp_buf);
+                if (n == 0) return false;   // chunk past the end of the table
+                vendor_send_response(rta_resp_buf, n);
+                return true;
+            }
+
+            case REQ_RTA_GET_BANDS: {
+                // Counts as a read: keepalive for auto-off, auto-start unless
+                // the config asked for MANUAL.
+                rta_note_read();
+                if (setup->wValue > 0xFF) return false;
+                RtaBandFrame frame;
+                if (!rta_get_band_frame((uint8_t)setup->wValue, &frame)) {
+                    return false;
+                }
+                memcpy(rta_resp_buf, &frame, sizeof(frame));
+                vendor_send_response(rta_resp_buf, sizeof(frame));
+                return true;
+            }
+
+            case REQ_RTA_GET_BINS: {
+                // wValue = byte offset, wLength = chunk size.  No lock: the
+                // frame carries a seq head and tail for the host to compare.
+                rta_note_read();
+                uint16_t flen = 0;
+                const uint8_t *frame = rta_bin_frame(&flen);
+                uint16_t off = setup->wValue;
+                if (frame == NULL || flen == 0 || off >= flen) return false;
+                uint16_t n = (uint16_t)(flen - off);
+                if (setup->wLength && setup->wLength < n) n = setup->wLength;
+                // Engine-owned static storage, so USB can send from it and an
+                // external transport's copy stays inside its own cap.
+                vendor_send_response(frame + off, n);
+                return true;
+            }
+
+            case REQ_RTA_GET_STATUS: {
+                // Deliberately not a read: polling status must not keep the
+                // analyser alive or start it.
+                RtaStatus st;
+                rta_get_status(&st);
+                memcpy(rta_resp_buf, &st, sizeof(st));
+                vendor_send_response(rta_resp_buf, sizeof(st));
+                return true;
+            }
+
+            case REQ_RTA_CONTROL: {
+                // Parameterless action in wValue (RTA_CTL_*), acknowledged
+                // with one status byte like REQ_SIGGEN_CONTROL.
+                if (!rta_control((uint8_t)(setup->wValue & 0xFF))) {
+                    return false;
+                }
+                resp_buf[0] = 1;
+                vendor_send_response(resp_buf, 1);
+                return true;
+            }
+
+            case REQ_RTA_GET_BANDS_ALL: {
+                // USB only: the response outgrows the external transports'
+                // 132-byte GET cap, so they poll 0x0B per channel.  Caller
+                // (the USB SETUP path) holds the bulk lock; see vendor_is_bulk_get.
+                if (_active_source != CTRL_SOURCE_USB) return false;
+                rta_note_read();
+                uint16_t mask = rta_live_mask();
+                uint16_t len = 0;
+                for (uint8_t i = 0; i < RTA_MAX_TRACKED; i++) {
+                    if (!(mask & (1u << i))) continue;
+                    // Packed struct, so byte alignment in the buffer is fine.
+                    RtaBandFrame *dst = (RtaBandFrame *)&bulk_param_buf[len];
+                    if (!rta_get_band_frame(i, dst)) memset(dst, 0, sizeof(*dst));
+                    len = (uint16_t)(len + sizeof(*dst));
+                }
+                // An empty live mask answers with a zero-length data stage
+                // rather than a STALL, so the host can tell "nothing live"
+                // from "command rejected".
+                if (setup->wLength < len) len = setup->wLength;
+                return tud_control_xfer(_vendor_rhport, _vendor_current_req,
+                                        bulk_param_buf, len);
+            }
         }
 
         return false;
@@ -3702,13 +4586,13 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             // Bulk GET streams from bulk_param_buf across many EP0 packets
             // after the handler returns; hold the lock until ACK so an
             // external transport can't re-collect into it mid-stream.
-            if (req->bRequest == REQ_GET_ALL_PARAMS &&
+            if (vendor_is_bulk_get(req->bRequest) &&
                 !vendor_bulk_try_acquire(CTRL_SOURCE_USB)) {
                 return false;
             }
             // GET path — dispatches into the legacy switch.
             bool ok = vendor_handle_get(req);
-            if (!ok && req->bRequest == REQ_GET_ALL_PARAMS) {
+            if (!ok && vendor_is_bulk_get(req->bRequest)) {
                 vendor_bulk_release(CTRL_SOURCE_USB);
             }
             if (!ok && req->bRequest == REQ_GET_ALL_PARAMS_CHUNK) {
@@ -3805,7 +4689,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
             vendor_bulk_release(CTRL_SOURCE_USB);
         }
         if (req->bmRequestType_bit.direction == TUSB_DIR_IN &&
-            req->bRequest == REQ_GET_ALL_PARAMS) {
+            vendor_is_bulk_get(req->bRequest)) {
             vendor_bulk_release(CTRL_SOURCE_USB);   // bulk GET fully streamed
         }
         if (req->bmRequestType_bit.direction == TUSB_DIR_OUT &&

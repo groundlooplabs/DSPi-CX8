@@ -132,6 +132,32 @@ spdif_rx_state_t spdif_rx_get_state();
 float spdif_rx_get_samp_freq_actual();
 
 /**
+* DSPi patch: coherent {decoded block count, completing IRQ time} pair; each
+* stable block is SPDIF_BLOCK_SIZE / 2 frames. Seqlock read, thread context.
+*
+* @param[out] block_cnt decoded-block count
+* @param[out] time_us IRQ entry timestamp (us since boot) pairing block_cnt
+*/
+void spdif_rx_get_block_ref(uint32_t* block_cnt, uint64_t* time_us);
+
+/**
+* DSPi patch: fifo count including in-flight words; 0 unless STABLE.
+*
+* @return uint32_t fifo count in 32bit words (2 words per sample for stereo)
+*/
+uint32_t spdif_rx_get_fifo_count_live();
+
+/**
+* DSPi patch: spdif_rx_read_fifo that may consume into the in-flight block
+* (sync/parity not yet verified). Returns 0 words unless STABLE.
+*
+* @param[out] buff pointer to get fifo address to read
+* @param[in] req_count 32bit word count to request
+* @return uint32_t 32bit word count actually read
+*/
+uint32_t spdif_rx_read_fifo_live(uint32_t** buff, uint32_t req_count);
+
+/**
 * get sampling frequency
 *
 * @return spdif_rx_samp_freq_t SAMP_FREQ_NONE, SAMP_FREQ_44100, SAMP_FREQ_48000, SAMP_FREQ_88200, SAMP_FREQ_96000, SAMP_FREQ_176400 or SAMP_FREQ_192000 

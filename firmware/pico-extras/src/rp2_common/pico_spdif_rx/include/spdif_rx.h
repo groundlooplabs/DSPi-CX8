@@ -41,11 +41,9 @@ extern "C" {
   #endif
 #endif
 
-// DSPi: sys_clk 307.2 MHz, PIO clock 122.88 MHz (div = 2.5).
-// At 122.88 MHz the cy values match the original 125 MHz programs exactly:
-//   48kHz: cy = 122880000 / 6144000  = 20
-//   96kHz: cy = 122880000 / 12288000 = 10
-//  192kHz: cy = 122880000 / 24576000 =  5
+// DSPi: sys_clk 307.2 MHz, PIO clock 122.88 MHz (div = 2.5). Cycles per symbol
+// at that clock, one decoder program each: 44.1k 21.77 (cy 22), 48k 20 (cy 20),
+// 88.2k 10.88 (cy 11), 96k 10 (cy 10), 192k 5 (cy 5, also used for 176.4k).
 #ifndef SPDIF_RX_SYS_CLK_FREQ
 #define SPDIF_RX_SYS_CLK_FREQ (307200000)
 #endif
@@ -130,6 +128,32 @@ spdif_rx_state_t spdif_rx_get_state();
 * @return float actual sampling frequency
 */
 float spdif_rx_get_samp_freq_actual();
+
+/**
+* DSPi patch: coherent {decoded block count, completing IRQ time} pair; each
+* stable block is SPDIF_BLOCK_SIZE / 2 frames. Seqlock read, thread context.
+*
+* @param[out] block_cnt decoded-block count
+* @param[out] time_us IRQ entry timestamp (us since boot) pairing block_cnt
+*/
+void spdif_rx_get_block_ref(uint32_t* block_cnt, uint64_t* time_us);
+
+/**
+* DSPi patch: fifo count including in-flight words; 0 unless STABLE.
+*
+* @return uint32_t fifo count in 32bit words (2 words per sample for stereo)
+*/
+uint32_t spdif_rx_get_fifo_count_live();
+
+/**
+* DSPi patch: spdif_rx_read_fifo that may consume into the in-flight block
+* (sync/parity not yet verified). Returns 0 words unless STABLE.
+*
+* @param[out] buff pointer to get fifo address to read
+* @param[in] req_count 32bit word count to request
+* @return uint32_t 32bit word count actually read
+*/
+uint32_t spdif_rx_read_fifo_live(uint32_t** buff, uint32_t req_count);
 
 /**
 * get sampling frequency

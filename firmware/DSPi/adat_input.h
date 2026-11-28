@@ -70,6 +70,11 @@ void adat_input_stop(void);
 // Returns frames delivered to process_input_block().
 uint32_t adat_input_poll(void);
 
+// Drop the input received but not yet delivered (whole frames, phase kept).
+// Prefill start only: nothing has been rendered since the outputs stopped, so
+// the stream simply starts later; see current_architecture.md "Output Latency".
+void adat_input_discard_queued(void);
+
 // Servo outputs to the recovered wire rate (slave mode + LOCKED only; cheap
 // no-op otherwise). Call every main-loop iteration; rate-limits internally.
 void adat_input_update_clock_servo(void);
@@ -82,11 +87,11 @@ bool adat_input_check_rate_change(void);
 // the RX cell period and re-sync, or park with rate_ok = false above 48 kHz.
 void adat_input_on_rate_change(uint32_t freq);
 
-// Last servo-applied SPDIF TX divider (16.8), 0 unless slave mode + LOCKED.
-// Consumed by adat_output_resync() so ADAT TX re-arms on the servoed divider.
-uint32_t adat_input_current_tx_divider(void);
-
 AdatInputState adat_input_get_state(void);
+
+// True while the receiver hardware is claimed and the RX ring DMA is live.
+// The authority for the exclusivity invariant (state can lag on the way in).
+bool adat_input_is_running(void);
 uint32_t adat_input_get_detected_rate(void);
 void adat_input_get_status(AdatInputStatusPacket *out);
 

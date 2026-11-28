@@ -5,22 +5,22 @@
  *
  * Multi-instance I2S audio output library for RP2040/RP2350.
  *
- * Architecture mirrors pico_audio_spdif_multi: instance-based API, shared
- * DMA IRQ handler with reference-counted enable/disable, per-PIO-block
- * program caching, and synchronized multi-instance start.
+ * Architecture mirrors pico_audio_spdif_multi: instance-based API, one
+ * free-running DMA ring per slot with no IRQs, per-PIO-block program caching,
+ * and synchronized multi-instance start.
  *
  * Key differences from SPDIF:
  *   - PIO program: 8-instruction I2S master (vs 4-instruction SPDIF NRZI)
- *   - Consumer stride: 8 bytes/sample (2 × int32) vs 16 bytes (2 × subframe)
+ *   - Ring stride: 8 bytes/frame (2 × int32) vs 16 bytes (2 × subframe)
  *   - DMA words per sample: 2 (vs 4 for SPDIF)
  *   - Encoding: simple left-shift by 8 (vs NRZI lookup table)
  *   - No preambles, channel status, or block structure
  *   - BCK/LRCLK shared across instances (side-set), data pin independent
- *   - Includes MCK generator on a separate PIO SM
+ *   - Includes the MCK generator (CLK_GPOUTn, no PIO SM)
  */
 
-// Per-block producer/consumer path; must stay in RAM under XIP builds
-// on both platforms (reached via connection function pointers).
+// Per-block ring writer and pumps; must stay in RAM under XIP builds on both
+// platforms (called from the RAM-resident pipeline and the stall alarm).
 #define I2S_TIME_CRITICAL __attribute__((noinline, section(".time_critical")))
 
 #include <stdio.h>
@@ -39,11 +39,8 @@
 #include "hardware/irq.h"
 #include "hardware/clocks.h"   // CLK_GPOUTn config + clock_gpio_init_int_frac8()
 #include "hardware/sync.h"
-
-#ifndef container_of
-#define container_of(ptr, type, member) \
-    ((type *)((char *)(ptr) - offsetof(type, member)))
-#endif
+#include "pico/time.h"
+#include "audio_clock_div.h"
 
 // ---------------------------------------------------------------------------
 // Global shared state
@@ -72,22 +69,30 @@ static struct pio_program i2s_extclk_prog = {
 // All other I2S SMs run the slave program (data-only, no clock output).
 static int8_t i2s_clock_master_index = -1;
 
-// Instance registry for DMA IRQ handler
+// Instance registry (starvation getters, group ops, master election)
 static audio_i2s_instance_t *i2s_instances[PICO_AUDIO_I2S_MAX_INSTANCES];
 static uint i2s_instance_count = 0;
 
-// DMA-starvation monitoring (mirrors pico_audio_spdif_multi): counts
-// consumer-empty DMA starts (silence fallback), per instance by slot index
-// (== dma_channel, same convention as the S/PDIF library).
-static volatile bool i2s_starvation_monitor_enabled = false;
-static volatile uint32_t i2s_dma_starvations = 0;
-static volatile uint32_t i2s_dma_starvations_by_inst[PICO_AUDIO_I2S_MAX_INSTANCES] = {0};
+// Ring geometry (see the S/PDIF library's "Ring output model" comment; the
+// I2S ring is the same design with 2 words/frame and pad-pattern silence).
+// Non-zero padding in the low 8 bits of every 32-bit wire word so a DAC's
+// zero-detect mute never latches (full rationale at the encode section).
+#define I2S_PAD_PATTERN   0x01
 
-// Track whether shared IRQ handler is installed per DMA IRQ line
-static bool i2s_irq_handler_installed[2] = {false, false};
+#define I2S_RING_FRAMES   PICO_AUDIO_I2S_RING_FRAMES
+#define I2S_RING_MASK     (I2S_RING_FRAMES - 1u)
+#define I2S_RING_WORDS    (I2S_RING_FRAMES * 2u)
+#define I2S_RING_BYTES    PICO_AUDIO_I2S_RING_BYTES
+#define I2S_WRITABLE_FRAMES (I2S_RING_FRAMES - PICO_AUDIO_I2S_ERASE_AHEAD)
+_Static_assert((I2S_RING_FRAMES & (I2S_RING_FRAMES - 1)) == 0,
+               "I2S ring frame count must be a power of two");
 
-// Reference count for DMA IRQ enable/disable
-static uint8_t i2s_irq_enable_count[2] = {0, 0};
+#if !PICO_RP2350
+// Reload source word for the RP2040 free-running pair. Deliberately
+// non-const: the DMA reads it from RAM during flash blackout windows
+// where an XIP fetch would stall the ring.
+static uint32_t i2s_ring_words_const = I2S_RING_WORDS;
+#endif
 
 // ---------------------------------------------------------------------------
 // MCK generator state
@@ -109,11 +114,253 @@ static uint32_t mck_div_24_8    = 0u;      // Last computed 24.8 fixed-point
                                            // enable in this state is refused.
 
 // ---------------------------------------------------------------------------
-// Forward declarations
+// Ring accounting (same model as the S/PDIF library)
 // ---------------------------------------------------------------------------
 
-static void __isr __time_critical_func(audio_i2s_dma_irq_handler)(void);
-static void __time_critical_func(i2s_audio_start_dma_transfer)(audio_i2s_instance_t *inst);
+I2S_TIME_CRITICAL
+uint32_t audio_i2s_ring_consumed_words(audio_i2s_instance_t *inst) {
+    uint32_t save = save_and_disable_interrupts();
+    uint32_t now = time_us_32();
+    uint32_t addr = dma_channel_hw_addr(inst->dma_channel)->read_addr;
+    uint32_t delta = (addr - inst->last_read_addr) & (I2S_RING_BYTES - 1u);
+    inst->last_read_addr = addr;
+    uint32_t elapsed_us = now - inst->last_read_time_us;
+    inst->last_read_time_us = now;
+    uint32_t words = delta / 4u;
+    // The address supplies the exact in-ring remainder; elapsed time only
+    // selects complete laps missed during a long main-loop/flash blackout.
+    // SM bit too: between enable_sync_prepare and the gated mask start
+    // (external LRCLK gate in I2S clock-slave mode) enabled is true while
+    // nothing consumes; elapsed time must not inject phantom laps there.
+    if (inst->enabled && inst->freq != 0 &&
+        (inst->pio->ctrl & (1u << inst->pio_sm))) {
+        // Fast path: under half a ring of elapsed time the rounded lap count
+        // below is provably zero, so the 64-bit divide runs only after a
+        // genuinely late read (see the S/PDIF twin).
+        uint64_t scaled = (uint64_t)elapsed_us * inst->freq * 2u + 500000u;
+        if (scaled >= (uint64_t)(I2S_RING_WORDS / 2u) * 1000000u) {
+            uint64_t expected_words = scaled / 1000000u;
+            if (expected_words > words) {
+                uint64_t missing = expected_words - words;
+                uint32_t laps = (uint32_t)((missing + I2S_RING_WORDS / 2u) /
+                                           I2S_RING_WORDS);
+                words += laps * I2S_RING_WORDS;
+            }
+        }
+    }
+    inst->consumed_words += words;
+    // Frames-native counter: wraps at 2^32 FRAMES, coherent with wr_frames.
+    // consumed_words divided down would wrap at 2^31 frames and desync
+    // all fill math after hours of continuous playback; the remainder
+    // carries mid-frame DMA positions across calls.
+    uint32_t t = inst->consumed_word_rem + words;
+    inst->consumed_frames += t / 2u;
+    inst->consumed_word_rem = (uint8_t)(t % 2u);
+    uint32_t out = inst->consumed_words;
+    restore_interrupts(save);
+    return out;
+}
+
+// Frames consumed since ring reset; the ONLY counter valid for fill and
+// deficit arithmetic (wrap-coherent with wr_frames).
+I2S_TIME_CRITICAL
+uint32_t audio_i2s_ring_consumed_frames(audio_i2s_instance_t *inst) {
+    (void)audio_i2s_ring_consumed_words(inst);
+    uint32_t save = save_and_disable_interrupts();
+    uint32_t out = inst->consumed_frames;
+    restore_interrupts(save);
+    return out;
+}
+
+I2S_TIME_CRITICAL
+uint32_t audio_i2s_ring_fill_frames(audio_i2s_instance_t *inst) {
+    return inst->wr_frames - audio_i2s_ring_consumed_frames(inst);
+}
+
+void audio_i2s_ring_reset(audio_i2s_instance_t *inst) {
+    // Atomic against the SOF ISR's consumed read: between the anchor and the
+    // hardware re-point it would count the stale address as a full lap.
+    uint32_t save = save_and_disable_interrupts();
+    inst->wr_frames = 0;
+    inst->erased_frames = 0;
+    inst->consumed_words = 0;
+    inst->consumed_frames = 0;
+    inst->consumed_word_rem = 0;
+    inst->last_read_addr = (uint32_t)(uintptr_t)inst->ring;
+    inst->last_read_time_us = time_us_32();
+    inst->snap_produced_frames = 0;
+    inst->snap_consumed_frames = 0;
+    inst->recovery_prewrite_fill_frames = UINT32_MAX;
+    // Re-anchor the HARDWARE read pointer too: the abort left it frozen
+    // mid-ring, and any consumed/fill read before the next arm would
+    // otherwise count a bogus base-to-stale delta into consumed_words,
+    // skewing this slot's accounting (and its re-arm offset) against the
+    // others. DMA is stopped here per the contract, so the write is safe.
+    dma_channel_set_read_addr(inst->dma_channel, inst->ring, false);
+    restore_interrupts(save);
+    // Stamp the whole ring with valid CURRENT-format silence: the re-arm
+    // prefetches into the PIO FIFO straight from position 0, and after an
+    // output-type switch (shared store) or at boot (uninitialized RAM) the raw
+    // contents are not valid for this format. Must follow the read-addr
+    // re-anchor above so the pump's consumed read is exactly zero.
+    audio_i2s_ring_silence_pump(inst, I2S_RING_FRAMES);
+}
+
+I2S_TIME_CRITICAL
+void audio_i2s_ring_skip(audio_i2s_instance_t *inst, uint32_t frames) {
+    inst->underrun_frames += frames;
+    inst->wr_frames += frames;
+    // Restamp silence through the new margin (see the S/PDIF twin).
+    uint32_t target = inst->wr_frames + PICO_AUDIO_I2S_ERASE_AHEAD;
+    uint32_t e = inst->erased_frames;
+    if ((int32_t)(target - e) > (int32_t)I2S_RING_FRAMES) e = target - I2S_RING_FRAMES;
+    while ((int32_t)(target - e) > 0) {
+        int32_t *dst = &inst->ring[(e & I2S_RING_MASK) * 2u];
+        dst[0] = (int32_t)I2S_PAD_PATTERN;
+        dst[1] = (int32_t)I2S_PAD_PATTERN;
+        e++;
+    }
+    inst->erased_frames = e;
+}
+
+// Silence pump; see the S/PDIF twin for the contract.
+I2S_TIME_CRITICAL
+void audio_i2s_ring_silence_pump(audio_i2s_instance_t *inst, uint32_t max_frames) {
+    uint32_t consumed = audio_i2s_ring_consumed_frames(inst);
+    uint32_t target = consumed + I2S_RING_FRAMES;
+    uint32_t e = inst->erased_frames;
+    if ((int32_t)(e - inst->wr_frames) < 0) e = inst->wr_frames;
+    int32_t need = (int32_t)(target - e);
+    if (need <= 0) return;
+    uint32_t n = ((uint32_t)need > max_frames) ? max_frames : (uint32_t)need;
+    while (n--) {
+        int32_t *dst = &inst->ring[(e & I2S_RING_MASK) * 2u];
+        dst[0] = (int32_t)I2S_PAD_PATTERN;
+        dst[1] = (int32_t)I2S_PAD_PATTERN;
+        e++;
+    }
+    inst->erased_frames = e;
+}
+
+I2S_TIME_CRITICAL
+void audio_i2s_ring_write_s32(audio_i2s_instance_t *inst,
+                              const int32_t *lr, uint32_t frames) {
+    uint32_t consumed = audio_i2s_ring_consumed_frames(inst);
+    // Reader ahead of the writer is a deficit, not a full ring (see the
+    // S/PDIF twin): rejecting it would split this slot's wr from its peers'.
+    int32_t signed_fill = (int32_t)(inst->wr_frames - consumed);
+    uint32_t fill = (signed_fill > 0) ? (uint32_t)signed_fill : 0u;
+
+    // All-or-nothing: a partial write would advance this slot's wr by a
+    // different amount than its peers', permanently skewing alignment. The
+    // DSPi give path admits a block only when EVERY enabled slot has space,
+    // and space only grows afterwards, so this reject is unreachable there.
+    uint32_t writable = (fill < I2S_WRITABLE_FRAMES) ? (I2S_WRITABLE_FRAMES - fill) : 0;
+    if (frames > writable) {
+        inst->drop_frames += frames;
+        inst->snap_produced_frames = inst->wr_frames;
+        inst->snap_consumed_frames = consumed;
+        return;
+    }
+
+    uint32_t w = inst->wr_frames;
+    for (uint32_t i = 0; i < frames; i++) {
+        int32_t *dst = &inst->ring[(w & I2S_RING_MASK) * 2u];
+        // 24-bit audio at MSB for I2S MSB-first output; pad pattern keeps
+        // 32-bit DAC zero-detect from latching on silence.
+        dst[0] = (lr[i * 2u]      << 8) | I2S_PAD_PATTERN;
+        dst[1] = (lr[i * 2u + 1u] << 8) | I2S_PAD_PATTERN;
+        w++;
+    }
+    inst->wr_frames = w;
+
+    // Signed ordering: raw compares break at the uint32 counter wrap.
+    uint32_t e = inst->erased_frames;
+    if ((int32_t)(e - w) < 0) e = w;
+    uint32_t target = w + PICO_AUDIO_I2S_ERASE_AHEAD;
+    while ((int32_t)(target - e) > 0) {
+        int32_t *dst = &inst->ring[(e & I2S_RING_MASK) * 2u];
+        dst[0] = (int32_t)I2S_PAD_PATTERN;
+        dst[1] = (int32_t)I2S_PAD_PATTERN;
+        e++;
+    }
+    inst->erased_frames = e;
+
+    // Recovery needs the fill before THIS block, not the post-write servo
+    // snapshot below. The just-written frames remain real audio ahead of
+    // PDM's first inserted zero and must not be counted as recovery silence.
+    // Clamped at 0 like the S/PDIF twin.
+    inst->recovery_prewrite_fill_frames = fill;
+
+    inst->snap_produced_frames = w;
+    inst->snap_consumed_frames = consumed;
+}
+
+// ---------------------------------------------------------------------------
+// Free-running DMA arm/stop
+// ---------------------------------------------------------------------------
+
+static void i2s_ring_dma_arm(audio_i2s_instance_t *inst) {
+    pio_sm_clear_fifos(inst->pio, inst->pio_sm);
+
+    // Anchor and hardware address move together (see the ring reset).
+    uint32_t save = save_and_disable_interrupts();
+    uint32_t offset = (inst->consumed_words * 4u) & (I2S_RING_BYTES - 1u);
+    uint8_t *start = (uint8_t *)inst->ring + offset;
+    // Keep the unwrap anchor exactly in step with the address programmed
+    // below so the first consumed read after (re)arm sees a zero delta.
+    inst->last_read_addr = (uint32_t)(uintptr_t)start;
+    inst->last_read_time_us = time_us_32();
+
+    dma_channel_config c = dma_channel_get_default_config(inst->dma_channel);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
+    channel_config_set_read_increment(&c, true);
+    channel_config_set_write_increment(&c, false);
+    channel_config_set_ring(&c, false, __builtin_ctz(I2S_RING_BYTES));
+    channel_config_set_dreq(&c, pio_get_dreq(inst->pio, inst->pio_sm, true));
+    channel_config_set_high_priority(&c, true);
+
+#if PICO_RP2350
+    dma_channel_set_config(inst->dma_channel, &c, false);
+    dma_channel_set_write_addr(inst->dma_channel, &inst->pio->txf[inst->pio_sm], false);
+    dma_channel_set_read_addr(inst->dma_channel, start, false);
+    dma_channel_set_trans_count(inst->dma_channel,
+                                dma_encode_endless_transfer_count(), true);
+#else
+    dma_channel_config r = dma_channel_get_default_config(inst->dma_reload_channel);
+    channel_config_set_transfer_data_size(&r, DMA_SIZE_32);
+    channel_config_set_read_increment(&r, false);
+    channel_config_set_write_increment(&r, false);
+    dma_channel_configure(inst->dma_reload_channel, &r,
+                          &dma_hw->ch[inst->dma_channel].al1_transfer_count_trig,
+                          &i2s_ring_words_const, 1, false);
+
+    channel_config_set_chain_to(&c, inst->dma_reload_channel);
+    dma_channel_set_config(inst->dma_channel, &c, false);
+    dma_channel_set_write_addr(inst->dma_channel, &inst->pio->txf[inst->pio_sm], false);
+    dma_channel_set_read_addr(inst->dma_channel, start, false);
+    dma_channel_set_trans_count(inst->dma_channel, I2S_RING_WORDS, true);
+#endif
+    restore_interrupts(save);
+}
+
+static void i2s_ring_dma_stop(audio_i2s_instance_t *inst) {
+#if !PICO_RP2350
+    // Break the chain loop before aborting so the reload cannot re-arm the
+    // data channel mid-abort.
+    hw_write_masked(&dma_hw->ch[inst->dma_channel].al1_ctrl,
+                    (uint32_t)inst->dma_channel << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB,
+                    DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
+    dma_hw->abort = (1u << inst->dma_channel) | (1u << inst->dma_reload_channel);
+    while ((dma_hw->ch[inst->dma_channel].ctrl_trig & DMA_CH0_CTRL_TRIG_BUSY_BITS) ||
+           (dma_hw->ch[inst->dma_reload_channel].ctrl_trig & DMA_CH0_CTRL_TRIG_BUSY_BITS))
+        tight_loop_contents();
+#else
+    dma_channel_abort(inst->dma_channel);
+    // Leave ENDLESS mode (mirrors adat_input_stop).
+    dma_channel_hw_addr(inst->dma_channel)->transfer_count = 0;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // PIO block index helper
@@ -172,6 +419,24 @@ static void i2s_extclk_evict_program(PIO pio) {
     i2s_extclk_patched_bck[idx] = 0xFF;
 }
 
+// Release every I2S program on a block with no I2S instance left, so the
+// S/PDIF library can load its 16-slot PIO encoder there; the next I2S setup
+// reloads lazily. Called only from teardown once the registry is updated.
+static void i2s_release_block_programs(PIO pio) {
+    uint idx = pio_get_index(pio);
+    i2s_extclk_evict_program(pio);
+    if (i2s_pio_program_offset[idx] >= 0) {
+        pio_remove_program(pio, &audio_i2s_clkout_program,
+                           (uint)i2s_pio_program_offset[idx]);
+        i2s_pio_program_offset[idx] = -1;
+    }
+    if (i2s_slave_pio_program_offset[idx] >= 0) {
+        pio_remove_program(pio, &audio_i2s_dataout_program,
+                           (uint)i2s_slave_pio_program_offset[idx]);
+        i2s_slave_pio_program_offset[idx] = -1;
+    }
+}
+
 // (Re)load the external-clock slave program on a PIO block with the current
 // BCK/LRCLK GPIOs patched into its wait instructions.  Reloads (remove + add)
 // only when the patched pin differs; no extclk SM on the block may be enabled
@@ -212,18 +477,20 @@ static uint i2s_extclk_load_program(PIO pio, uint8_t bck_pin) {
         i2s_extclk_prog_ram[i] = i2s_patch_wait_gpio(instr, pin);
     }
     i2s_extclk_patched_bck[idx] = bck_pin;
-    i2s_extclk_pio_program_offset[idx] = pio_add_program(pio, &i2s_extclk_prog);
-    return (uint)i2s_extclk_pio_program_offset[idx];
+    // Cannot share the block with the 16-slot S/PDIF PIO encoder; the slot
+    // rebuild selects the software S/PDIF encoder before any setup runs.
+    int off = pio_add_program(pio, &i2s_extclk_prog);
+    if (off < 0) panic("I2S extclk program does not fit in PIO%u", idx);
+    i2s_extclk_pio_program_offset[idx] = off;
+    return (uint)off;
 }
 
 // Compute the I2S clock divider in 24.8 fixed-point for a given sample rate.
 static uint32_t i2s_compute_divider(uint32_t sample_freq) {
-    uint32_t system_clock_frequency = clock_get_hz(clk_sys);
-    assert(system_clock_frequency < 0x40000000);
-
-    // divider = sys_clk * 2 / sample_freq (ceiling division to match SPDIF rounding)
-    uint64_t num = (uint64_t)system_clock_frequency * 2;
-    uint32_t divider = (uint32_t)((num + sample_freq - 1) / sample_freq);
+    // Exactly 2x the shared base, never an independently rounded sys*2/Fs
+    // (audio_clock_div.h): a ratio error between output types is a rate
+    // offset no common sys_clk trim can correct.
+    uint32_t divider = audio_base_divider_16_8(sample_freq) * 2u;
     assert(divider < 0x1000000);
     return divider;
 }
@@ -251,37 +518,13 @@ static void i2s_update_pio_frequency(audio_i2s_instance_t *inst, uint32_t sample
             other->freq = sample_freq;
         }
     }
-    // Also update the triggering instance (it may not be registered yet during setup)
-    if (!inst->external_clock) {
-        pio_sm_set_clkdiv_int_frac(inst->pio, inst->pio_sm,
-                                    divider >> 8u, divider & 0xffu);
-    }
-    inst->freq = sample_freq;
-}
-
-// ---------------------------------------------------------------------------
-// Connection callbacks
-// ---------------------------------------------------------------------------
-
-I2S_TIME_CRITICAL
-static audio_buffer_t *i2s_wrap_consumer_take(audio_connection_t *connection, bool block) {
-    // Recover the instance from the embedded connection
-    audio_i2s_instance_t *inst = container_of(
-        (struct producer_pool_blocking_give_connection *)connection,
-        audio_i2s_instance_t, connection);
-
-    // Support dynamic frequency shifting
-    if (connection->producer_pool->format->sample_freq != inst->freq) {
-        i2s_update_pio_frequency(inst, connection->producer_pool->format->sample_freq);
-    }
-    return consumer_pool_take_buffer_default(connection, block);
 }
 
 // ---------------------------------------------------------------------------
 // I2S sample encoding: left-justify 24-bit audio into 32-bit I2S frames
 //
-// Producer buffer: interleaved int32_t L/R pairs, 24-bit audio in bits [23:0]
-// Consumer buffer: interleaved int32_t L/R pairs, 24-bit audio in bits [31:8]
+// Writer input: interleaved int32_t L/R pairs, 24-bit audio in bits [23:0]
+// Ring words:   interleaved int32_t L/R pairs, 24-bit audio in bits [31:8]
 //
 // The PIO shifts MSB-first, so audio must be in the upper 24 bits.
 // The lower 8 bits carry an anti-zero-detect-mute marker so DACs configured
@@ -298,105 +541,35 @@ static audio_buffer_t *i2s_wrap_consumer_take(audio_connection_t *connection, bo
 // minimum possible disturbance — a single LSB at bit 0 of the 32-bit frame.
 // 24-bit-configured DACs are not helped by this trick (they can't see [7:0]);
 // for them the muted-output click problem must be addressed elsewhere.
-#define I2S_PAD_PATTERN  0x01
-
-// The shared per-slot consumer pool sizes its data blocks to the S/PDIF stride;
-// the I2S stride must fit within that. Pin it to the real frame size here.
-_Static_assert(PICO_AUDIO_I2S_CONSUMER_FRAME_BYTES == 2 * sizeof(int32_t),
-               "PICO_AUDIO_I2S_CONSUMER_FRAME_BYTES must equal the stereo I2S frame stride");
-
-// I2S producer-give callback.
-//
-// Follows the same pattern as SPDIF's stereo_to_spdif_producer_give_s32():
-//   1. Take a free consumer buffer (blocking — waits for DMA to return one)
-//   2. Convert producer samples into consumer format
-//   3. Return producer buffer to free list via queue_free_audio_buffer()
-//      (NOT give_audio_buffer, which would re-trigger this callback → recursion)
-//   4. Give consumer buffer to prepared list for DMA pickup
-//
-I2S_TIME_CRITICAL
-static void i2s_wrap_producer_give(audio_connection_t *connection, audio_buffer_t *buffer) {
-    // Mirrors producer_pool_blocking_give(): consume producer samples into
-    // free consumer buffers, then queue completed consumer buffers to prepared.
-    struct producer_pool_blocking_give_connection *pbc =
-        (struct producer_pool_blocking_give_connection *)connection;
-    uint32_t pos = 0;
-
-    while (pos < buffer->sample_count) {
-        if (!pbc->current_consumer_buffer) {
-            pbc->current_consumer_buffer = get_free_audio_buffer(connection->consumer_pool, true);
-            pbc->current_consumer_buffer_pos = 0;
-        }
-
-        uint32_t in_remaining = buffer->sample_count - pos;
-        uint32_t out_remaining = pbc->current_consumer_buffer->max_sample_count -
-                                 pbc->current_consumer_buffer_pos;
-        uint32_t sample_count = in_remaining < out_remaining ? in_remaining : out_remaining;
-
-        int32_t *src = ((int32_t *)buffer->buffer->bytes) + (pos * 2);
-        int32_t *dst = ((int32_t *)pbc->current_consumer_buffer->buffer->bytes) +
-                       (pbc->current_consumer_buffer_pos * 2);
-
-        // PIO enters at the left channel slot — DMA order matches producer order (L,R).
-        // Left-shift by 8 to place 24-bit audio at MSB for I2S MSB-first output;
-        // OR I2S_PAD_PATTERN into the unused bottom 8 padding bits so the DAC's
-        // zero-detect mute (32-bit-mode) never sees an all-zero frame.
-        for (uint32_t i = 0; i < sample_count; i++) {
-            dst[i * 2]     = (src[i * 2]     << 8) | I2S_PAD_PATTERN;
-            dst[i * 2 + 1] = (src[i * 2 + 1] << 8) | I2S_PAD_PATTERN;
-        }
-
-        pos += sample_count;
-        pbc->current_consumer_buffer_pos += sample_count;
-
-        if (pbc->current_consumer_buffer_pos ==
-            pbc->current_consumer_buffer->max_sample_count) {
-            pbc->current_consumer_buffer->sample_count =
-                pbc->current_consumer_buffer->max_sample_count;
-            queue_full_audio_buffer(connection->consumer_pool,
-                                    pbc->current_consumer_buffer);
-            pbc->current_consumer_buffer = NULL;
-        }
-    }
-
-    // Return producer buffer directly to free list (avoids recursive callback).
-    queue_free_audio_buffer(connection->producer_pool, buffer);
-}
+// (I2S_PAD_PATTERN itself is defined with the ring geometry near the top.)
 
 // ---------------------------------------------------------------------------
 // audio_i2s_setup
 // ---------------------------------------------------------------------------
 
-const audio_format_t *audio_i2s_setup(audio_i2s_instance_t *inst,
-                                       const audio_format_t *intended_audio_format,
-                                       const audio_i2s_config_t *config) {
+void audio_i2s_setup(audio_i2s_instance_t *inst, uint32_t sample_freq,
+                     const audio_i2s_config_t *config) {
     assert(i2s_instance_count < PICO_AUDIO_I2S_MAX_INSTANCES);
 
     // Store hardware config into instance
     inst->pio = i2s_pio_block_from_index(config->pio);
     inst->pio_sm = config->pio_sm;
     inst->dma_channel = config->dma_channel;
-    inst->dma_irq = config->dma_irq;
     inst->data_pin = config->data_pin;
     inst->clock_pin_base = config->clock_pin_base;
     inst->external_clock = config->external_clock;
     inst->clock_master = config->external_clock ? false : config->clock_master;
-    inst->playing_buffer = NULL;
+    inst->dma_reload_channel = config->dma_reload_channel;
     inst->freq = 0;
     inst->enabled = false;
-    inst->words_consumed = 0;
-    inst->current_transfer_words = 0;
-    inst->consumer_pool = NULL;
-
-    // This instance struct may be reused across output-type switches.
-    // Clear carry-over connection state so a stale staging pointer from a
-    // previous lifetime cannot be consumed after reconnect.
-    memset(&inst->connection, 0, sizeof(inst->connection));
-
-    // Assert all instances share the same DMA IRQ line
-    if (i2s_instance_count > 0) {
-        assert(inst->dma_irq == i2s_instances[0]->dma_irq);
-    }
+    // Stable slot identity for stats and the shared slot ring.
+    inst->instance_index = config->dma_channel;
+    assert(config->ring_base != NULL);
+    assert(((uintptr_t)config->ring_base & (I2S_RING_BYTES - 1u)) == 0);
+    inst->ring = (int32_t *)config->ring_base;
+    inst->underrun_frames = 0;
+    inst->drop_frames = 0;
+    audio_i2s_ring_reset(inst);
 
     // GPIO init for data pin (always)
     pio_gpio_init(inst->pio, config->data_pin);
@@ -471,186 +644,21 @@ const audio_format_t *audio_i2s_setup(audio_i2s_instance_t *inst,
                inst->pio_sm, inst->data_pin);
     }
 
-    // Initialize per-instance silence buffer (DMA-sized).  Filled with the
-    // I2S_PAD_PATTERN word (audio bits zero, padding bits non-zero) so the
-    // DAC sees non-zero frames during DMA underruns and doesn't engage
-    // zero-detect mute mid-stream.
-    inst->consumer_buffer_format.format = &inst->consumer_format;
-    inst->silence_buffer.sample_count = PICO_AUDIO_I2S_DMA_SAMPLE_COUNT;
-    inst->silence_buffer.max_sample_count = PICO_AUDIO_I2S_DMA_SAMPLE_COUNT;
-    inst->silence_buffer.format = &inst->consumer_buffer_format;
-
-    // I2S silence: 48 samples × 2 channels × 4 bytes = 384 bytes, static backing (no heap)
-    const size_t silence_bytes = sizeof(inst->silence_data);
-    inst->silence_mem.bytes = inst->silence_data;
-    inst->silence_mem.size = silence_bytes;
-    inst->silence_mem.flags = 0;
-    inst->silence_buffer.buffer = &inst->silence_mem;
-    {
-        int32_t *p = (int32_t *)inst->silence_buffer.buffer->bytes;
-        const size_t word_count = silence_bytes / sizeof(int32_t);
-        for (size_t i = 0; i < word_count; i++) {
-            p[i] = (int32_t)I2S_PAD_PATTERN;
-        }
-    }
-
     __mem_fence_release();
 
-    // DMA setup
+    // Claim DMA; configuration happens at each arm.
     dma_channel_claim(inst->dma_channel);
-
-    dma_channel_config dma_config = dma_channel_get_default_config(inst->dma_channel);
-    channel_config_set_dreq(&dma_config, pio_get_dreq(inst->pio, inst->pio_sm, true));
-
-#if PICO_RP2350
-    // RP2350 requires explicit high priority for DMA to prevent audio underruns
-    channel_config_set_high_priority(&dma_config, true);
+#if !PICO_RP2350
+    dma_channel_claim(inst->dma_reload_channel);
 #endif
 
-    dma_channel_configure(inst->dma_channel,
-                          &dma_config,
-                          &inst->pio->txf[inst->pio_sm],  // dest: PIO TX FIFO
-                          NULL,   // src: set per transfer
-                          0,      // count: set per transfer
-                          false   // don't trigger yet
-    );
-
-    // Install shared IRQ handler once per DMA IRQ line
-    if (!i2s_irq_handler_installed[inst->dma_irq]) {
-        irq_add_shared_handler(DMA_IRQ_0 + inst->dma_irq, audio_i2s_dma_irq_handler,
-                               PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
-        i2s_irq_handler_installed[inst->dma_irq] = true;
-    }
-
-    // Clear any stale completion flag from prior channel users before unmasking.
-    dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-    dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, 1);
-
-    // Register instance atomically against DMA IRQ iteration.
+    // Register instance.
     uint32_t save = save_and_disable_interrupts();
     i2s_instances[i2s_instance_count++] = inst;
     restore_interrupts(save);
 
-    return intended_audio_format;
-}
-
-// ---------------------------------------------------------------------------
-// audio_i2s_connect_extra
-// ---------------------------------------------------------------------------
-
-bool audio_i2s_connect_extra(audio_i2s_instance_t *inst,
-                              audio_buffer_pool_t *producer,
-                              bool buffer_on_give, audio_buffer_pool_t *consumer_pool,
-                              audio_connection_t *connection) {
-    printf("Connecting PIO I2S audio (SM%d, data GPIO %d, BCK GPIO %d)\n",
-           inst->pio_sm, inst->data_pin, inst->clock_pin_base);
-
-    assert(producer->format->format == AUDIO_BUFFER_FORMAT_PCM_S32);
-
-    // Consumer format: raw PCM for I2S (2 × int32 per stereo sample)
-    inst->consumer_format.format = AUDIO_BUFFER_FORMAT_PIO_I2S;
-    inst->consumer_format.sample_freq = producer->format->sample_freq;
-    inst->consumer_format.channel_count = 2;
-    inst->consumer_buffer_format.format = &inst->consumer_format;
-    inst->consumer_buffer_format.sample_stride = 2 * sizeof(int32_t);  // 8 bytes
-
-    // Reuse the caller's pool (one static pool per slot, shared with this slot's
-    // S/PDIF instance) — re-point its buffers at the I2S format and reclaim them
-    // all to the free list. No alloc/free across output-type switches.
-    assert(consumer_pool);
-    inst->consumer_pool = consumer_pool;
-    audio_consumer_pool_reformat(consumer_pool, &inst->consumer_buffer_format,
-                                 PICO_AUDIO_I2S_DMA_SAMPLE_COUNT);
-
-    // Pre-fill all consumer buffers with I2S_PAD_PATTERN words (audio bits
-    // zero, padding bits non-zero) so the very first DMA transfers — which
-    // can run before the producer pipeline has filled them — present
-    // non-zero frames to the DAC and don't latch zero-detect mute on
-    // startup.
-    {
-        const size_t buf_words = PICO_AUDIO_I2S_DMA_SAMPLE_COUNT * 2;
-        for (audio_buffer_t *buffer = consumer_pool->free_list; buffer; buffer = buffer->next) {
-            int32_t *p = (int32_t *)buffer->buffer->bytes;
-            for (size_t i = 0; i < buf_words; i++) {
-                p[i] = (int32_t)I2S_PAD_PATTERN;
-            }
-        }
-    }
-
-    i2s_update_pio_frequency(inst, producer->format->sample_freq);
-
-    __mem_fence_release();
-
-    if (!connection) {
-        printf("I2S stereo 24-bit at %d Hz\n", (int)producer->format->sample_freq);
-
-        // Initialize the embedded connection callbacks
-        inst->connection.core.consumer_pool_take = i2s_wrap_consumer_take;
-        inst->connection.core.consumer_pool_give = consumer_pool_give_buffer_default;
-        inst->connection.core.producer_pool_take = producer_pool_take_buffer_default;
-        inst->connection.core.producer_pool_give = i2s_wrap_producer_give;
-        connection = &inst->connection.core;
-    }
-    audio_complete_connection(connection, producer, inst->consumer_pool);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// DMA transfer
-// ---------------------------------------------------------------------------
-
-static void __time_critical_func(i2s_audio_start_dma_transfer)(audio_i2s_instance_t *inst) {
-    assert(!inst->playing_buffer);
-    audio_buffer_t *ab = take_audio_buffer(inst->consumer_pool, false);
-
-    inst->playing_buffer = ab;
-    if (!ab) {
-        // Play silence on underrun
-        ab = &inst->silence_buffer;
-
-        if (i2s_starvation_monitor_enabled) {
-            i2s_dma_starvations++;
-            if (inst->dma_channel < PICO_AUDIO_I2S_MAX_INSTANCES) {
-                i2s_dma_starvations_by_inst[inst->dma_channel]++;
-            }
-        }
-
-        extern int overruns;
-        extern volatile bool preset_loading;
-        if (!preset_loading)
-            overruns++;
-    }
-
-    // I2S: 2 DMA words per stereo sample (1 int32 L + 1 int32 R)
-    uint32_t transfer_words = ab->sample_count * 2;
-    inst->current_transfer_words = transfer_words;
-    dma_channel_transfer_from_buffer_now(inst->dma_channel, ab->buffer->bytes, transfer_words);
-}
-
-// ---------------------------------------------------------------------------
-// DMA IRQ handler — iterates all registered I2S instances
-// ---------------------------------------------------------------------------
-
-void __isr __time_critical_func(audio_i2s_dma_irq_handler)(void) {
-    for (uint i = 0; i < i2s_instance_count; i++) {
-        audio_i2s_instance_t *inst = i2s_instances[i];
-        if (dma_irqn_get_channel_status(inst->dma_irq, inst->dma_channel)) {
-            dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-
-            // Track total DMA words consumed (for USB feedback endpoint)
-            inst->words_consumed += inst->current_transfer_words;
-
-            // Free the buffer we just finished playing
-            if (inst->playing_buffer) {
-                extern volatile uint32_t pio_samples_dma;
-                pio_samples_dma++;
-
-                give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-                inst->playing_buffer = NULL;
-            }
-            i2s_audio_start_dma_transfer(inst);
-        }
-    }
+    // After registration: the update retunes every I2S SM on this block.
+    i2s_update_pio_frequency(inst, sample_freq);
 }
 
 // ---------------------------------------------------------------------------
@@ -659,21 +667,12 @@ void __isr __time_critical_func(audio_i2s_dma_irq_handler)(void) {
 
 void audio_i2s_set_enabled(audio_i2s_instance_t *inst, bool enabled) {
     if (enabled != inst->enabled) {
-#ifndef NDEBUG
         if (enabled) {
-            puts("Enabling PIO I2S audio\n");
-            printf("(on core %d)\n", get_core_num());
-        }
-#endif
-        if (enabled) {
-            if (i2s_irq_enable_count[inst->dma_irq]++ == 0)
-                irq_set_enabled(DMA_IRQ_0 + inst->dma_irq, true);
-            i2s_audio_start_dma_transfer(inst);
+            i2s_ring_dma_arm(inst);
             pio_sm_set_enabled(inst->pio, inst->pio_sm, true);
         } else {
             pio_sm_set_enabled(inst->pio, inst->pio_sm, false);
-            if (--i2s_irq_enable_count[inst->dma_irq] == 0)
-                irq_set_enabled(DMA_IRQ_0 + inst->dma_irq, false);
+            i2s_ring_dma_stop(inst);
         }
         inst->enabled = enabled;
     }
@@ -683,24 +682,30 @@ void audio_i2s_set_enabled(audio_i2s_instance_t *inst, bool enabled) {
 // audio_i2s_change_data_pin
 // ---------------------------------------------------------------------------
 
+// Release a pin to high-Z, but only while it is still muxed to `pio`: a pin
+// another subsystem claimed (SIO, GPCK, another PIO) is no longer ours.
+static void i2s_release_pin(PIO pio, uint pin) {
+    if (gpio_get_function(pin) != (gpio_function_t)pio_get_funcsel(pio)) return;
+    gpio_set_function(pin, GPIO_FUNC_NULL);
+    gpio_set_dir(pin, GPIO_IN);
+}
+
 void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
     assert(!inst->enabled);
 
-    // Mask DMA IRQ for this channel during reinit
-    dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
+    i2s_release_pin(inst->pio, inst->data_pin);
 
-    // Abort any stale DMA transfer
-    dma_channel_abort(inst->dma_channel);
+    audio_i2s_attach_data_pin(inst, new_pin);
+}
 
-    // Return in-flight buffer to consumer pool
-    if (inst->playing_buffer != NULL) {
-        give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-        inst->playing_buffer = NULL;
-    }
+// ---------------------------------------------------------------------------
+// audio_i2s_attach_data_pin
+// ---------------------------------------------------------------------------
 
-    // Release old data pin from PIO mux -> high-Z
-    gpio_set_function(inst->data_pin, GPIO_FUNC_NULL);
-    gpio_set_dir(inst->data_pin, GPIO_IN);
+void audio_i2s_attach_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
+    assert(!inst->enabled);
+
+    i2s_ring_dma_stop(inst);
 
     // Claim new data pin for PIO
     pio_gpio_init(inst->pio, new_pin);
@@ -742,10 +747,6 @@ void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
             pio_clkdiv_restart_sm_mask(inst->pio, sm_mask);
     }
 
-    // Clear any stale DMA completion flag, then unmask
-    dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-    dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, true);
-
     inst->data_pin = new_pin;
 }
 
@@ -753,7 +754,7 @@ void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
 // audio_i2s_enable_sync — synchronized start for multiple instances
 // ---------------------------------------------------------------------------
 
-// Prepare-only half of the synchronized start: SM rewind, IRQ refcounts, DMA
+// Prepare-only half of the synchronized start: SM rewind, ring DMA
 // priming and enabled-flag bookkeeping, WITHOUT starting the SMs.  Returns
 // the SM mask for the (single, shared) PIO block; the caller performs the
 // pio_enable_sm_mask_in_sync.  Lets a caller prime BOTH output types first
@@ -795,12 +796,10 @@ uint32_t audio_i2s_enable_sync_prepare(audio_i2s_instance_t *instances[], uint c
             pio_interrupt_clear(inst->pio, AUDIO_I2S_EXTCLK_SLIP_IRQ);
     }
 
-    // Enable DMA IRQ and prime DMA for all instances
+    // Arm free-running DMA for all instances (pre-fills each PIO FIFO,
+    // then stalls on DREQ until the synchronized SM start).
     for (uint i = 0; i < count; i++) {
-        audio_i2s_instance_t *inst = instances[i];
-        if (i2s_irq_enable_count[inst->dma_irq]++ == 0)
-            irq_set_enabled(DMA_IRQ_0 + inst->dma_irq, true);
-        i2s_audio_start_dma_transfer(inst);
+        i2s_ring_dma_arm(instances[i]);
     }
 
     // All instances share one PIO block (asserted); build its SM mask
@@ -825,24 +824,30 @@ void audio_i2s_enable_sync(audio_i2s_instance_t *instances[], uint count) {
     restore_interrupts(save);
 }
 
-void audio_i2s_set_starvation_monitoring(bool enabled) {
-    i2s_starvation_monitor_enabled = enabled;
-}
-
+// Starvation counters are FRAMES of silence exposed to the wire (ring
+// underrun accounting, always on).
 void audio_i2s_reset_dma_starvations(void) {
-    i2s_dma_starvations = 0;
-    for (uint i = 0; i < PICO_AUDIO_I2S_MAX_INSTANCES; i++) {
-        i2s_dma_starvations_by_inst[i] = 0;
+    for (uint i = 0; i < i2s_instance_count; i++) {
+        i2s_instances[i]->underrun_frames = 0;
+        i2s_instances[i]->drop_frames = 0;
     }
 }
 
 uint32_t audio_i2s_get_dma_starvations(void) {
-    return i2s_dma_starvations;
+    uint32_t total = 0;
+    for (uint i = 0; i < i2s_instance_count; i++) {
+        total += i2s_instances[i]->underrun_frames;
+    }
+    return total;
 }
 
 uint32_t audio_i2s_get_dma_starvations_instance(uint index) {
-    if (index >= PICO_AUDIO_I2S_MAX_INSTANCES) return 0;
-    return i2s_dma_starvations_by_inst[index];
+    for (uint i = 0; i < i2s_instance_count; i++) {
+        if (i2s_instances[i]->instance_index == index) {
+            return i2s_instances[i]->underrun_frames;
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -853,65 +858,24 @@ void audio_i2s_teardown(audio_i2s_instance_t *inst) {
     // Disable if still running
     if (inst->enabled) {
         audio_i2s_set_enabled(inst, false);
+    } else {
+        i2s_ring_dma_stop(inst);
     }
 
-    // Mask DMA IRQ and abort
-    dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-    dma_channel_abort(inst->dma_channel);
-    dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-
-    // Return in-flight buffer owned by this instance.
-    if (inst->playing_buffer != NULL) {
-        if (inst->consumer_pool != NULL) {
-            give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-        }
-        inst->playing_buffer = NULL;
-    }
-
-    // Return any partially filled producer->consumer staging buffer.
-    // This pointer lives in the embedded connection object, not the DMA path,
-    // so teardown must explicitly drain it before freeing the pool.
-    if (inst->connection.current_consumer_buffer != NULL) {
-        if (inst->consumer_pool != NULL) {
-            queue_free_audio_buffer(inst->consumer_pool,
-                                    inst->connection.current_consumer_buffer);
-        }
-        inst->connection.current_consumer_buffer = NULL;
-    }
-    inst->connection.current_consumer_buffer_pos = 0;
-
-    // Break bidirectional connection links before pool free so accidental
-    // post-teardown take/give paths fail fast instead of touching freed memory.
-    if (inst->consumer_pool &&
-        inst->consumer_pool->connection == &inst->connection.core) {
-        inst->consumer_pool->connection = NULL;
-    }
-    if (inst->connection.core.producer_pool &&
-        inst->connection.core.producer_pool->connection == &inst->connection.core) {
-        inst->connection.core.producer_pool->connection = NULL;
-    }
-    inst->connection.core.producer_pool_take = NULL;
-    inst->connection.core.producer_pool_give = NULL;
-    inst->connection.core.consumer_pool_take = NULL;
-    inst->connection.core.consumer_pool_give = NULL;
-    inst->connection.core.producer_pool = NULL;
-    inst->connection.core.consumer_pool = NULL;
-
-    // The consumer pool is a caller-owned static pool shared with this slot's
-    // S/PDIF instance — do NOT free it; just detach. It is re-formatted on the
-    // next connect (output-type switch). The silence buffer is backed by static
-    // instance storage (inst->silence_mem/silence_data) — also nothing to free.
-    inst->consumer_pool = NULL;
+    // Setup reassigns ring from config; NULL marks the slot as not set up.
+    inst->ring = NULL;
 
     // Release data pin
-    gpio_set_function(inst->data_pin, GPIO_FUNC_NULL);
-    gpio_set_dir(inst->data_pin, GPIO_IN);
+    i2s_release_pin(inst->pio, inst->data_pin);
 
-    // Unclaim DMA channel and PIO SM
+    // Unclaim DMA channel(s) and PIO SM
     dma_channel_unclaim(inst->dma_channel);
+#if !PICO_RP2350
+    dma_channel_unclaim(inst->dma_reload_channel);
+#endif
     pio_sm_unclaim(inst->pio, inst->pio_sm);
 
-    // Remove from instance registry atomically against DMA IRQ iteration.
+    // Remove from the instance registry atomically against interrupt-context readers.
     bool was_master = inst->clock_master;
     uint32_t save = save_and_disable_interrupts();
     for (uint i = 0; i < i2s_instance_count; i++) {
@@ -930,16 +894,20 @@ void audio_i2s_teardown(audio_i2s_instance_t *inst) {
 
         if (i2s_instance_count == 0) {
             // Last I2S instance removed — release BCK/LRCLK to high-Z
-            gpio_set_function(inst->clock_pin_base, GPIO_FUNC_NULL);
-            gpio_set_dir(inst->clock_pin_base, GPIO_IN);
-            gpio_set_function(inst->clock_pin_base + 1, GPIO_FUNC_NULL);
-            gpio_set_dir(inst->clock_pin_base + 1, GPIO_IN);
+            i2s_release_pin(inst->pio, inst->clock_pin_base);
+            i2s_release_pin(inst->pio, inst->clock_pin_base + 1);
         }
         // If other instances remain, do NOT release BCK/LRCLK — the pins
         // hold their last driven level (no high-Z glitch). The caller is
         // responsible for promoting a slave to master and restarting in sync.
     }
     restore_interrupts(save);
+
+    bool block_idle = true;
+    for (uint i = 0; i < i2s_instance_count; i++) {
+        if (i2s_instances[i]->pio == inst->pio) { block_idle = false; break; }
+    }
+    if (block_idle) i2s_release_block_programs(inst->pio);
 
     printf("I2S teardown: SM%d %s, data GPIO %d (instances remaining: %d)\n",
            inst->pio_sm, was_master ? "(was master)" : "(slave)",
@@ -965,20 +933,10 @@ void audio_i2s_update_all_frequencies(uint32_t sample_freq) {
     for (uint i = 0; i < i2s_instance_count; i++) {
         audio_i2s_instance_t *inst = i2s_instances[i];
 
-        // Quiesce currently enabled instances before sync re-enable.
-        // This keeps i2s_irq_enable_count balanced: audio_i2s_enable_sync()
-        // increments the refcount, so we must pair it with a decrement here.
-        // Also abort DMA to avoid overlapping old/new transfers across restart.
+        // Quiesce currently enabled instances before sync re-enable
+        // (set_enabled(false) stops the SM and the free-running DMA).
         if (inst->enabled) {
             audio_i2s_set_enabled(inst, false);
-            dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-            dma_channel_abort(inst->dma_channel);
-            dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-            if (inst->playing_buffer) {
-                give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-                inst->playing_buffer = NULL;
-            }
-            dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, true);
             active[active_count++] = inst;
         }
 
@@ -1058,11 +1016,6 @@ bool __time_critical_func(audio_i2s_extclk_framing_slipped)(void) {
 //   running.  clock_gpio_init_int_frac8() reloads the DIV register and
 //   re-asserts the ENABLE bit without dropping the pin between cycles.
 //
-// SPDIF clock-domain servo:
-//   audio_i2s_mck_set_divider(div_24_8) bypasses the (Fs × multiplier)
-//   computation and writes a raw 24.8 divider — used by spdif_input.c to
-//   apply ppm-level corrections from the resampler / clock servo.
-//
 // Reference table at sys_clk = 307.2 MHz:
 //
 //   Fs      Mult    MCK target      Divider 24.8                  Type
@@ -1123,8 +1076,11 @@ void audio_i2s_mck_set_enabled(bool enabled) {
         // make that explicit), no clock leaves the chip.  The generator
         // continues running internally — quiescent draw is a few µA, well
         // below the noise floor of the rest of the design.
-        gpio_set_function(mck_pin_current, GPIO_FUNC_NULL);
-        gpio_set_dir(mck_pin_current, GPIO_IN);
+        // Only while the pad is still ours (another subsystem may own it now).
+        if (gpio_get_function(mck_pin_current) == GPIO_FUNC_GPCK) {
+            gpio_set_function(mck_pin_current, GPIO_FUNC_NULL);
+            gpio_set_dir(mck_pin_current, GPIO_IN);
+        }
         mck_running = false;
         printf("MCK disabled on GPIO %u\n", (uint)mck_pin_current);
     }
@@ -1142,26 +1098,10 @@ void audio_i2s_mck_update_frequency(uint32_t sample_freq, uint32_t multiplier) {
         multiplier = 128;
     }
 
-    uint32_t sys_clk = clock_get_hz(clk_sys);
-
-    // 24.8 fixed-point divider:
-    //   div         = sys_clk / MCK = sys_clk / (Fs × multiplier)
-    //   div_24.8    = div × 256
-    //               = sys_clk × 256 / (Fs × multiplier)
-    //
-    // NB: the previous PIO toggle program needed a ÷2 in the denominator
-    // (PIO clk = 2 × MCK because the program emits one transition per
-    // PIO cycle, so a full MCK period spans two PIO cycles).  With
-    // CLK_GPOUTn the divider applies one-to-one — net result: 2× more
-    // effective divider precision at the same Fs.  See the reference
-    // table at the top of this section for which Fs/mult combinations
-    // are now integer.
-    //
-    // 64-bit intermediate avoids overflow: sys_clk × 256 for sys_clk =
-    // 307.2 MHz already exceeds 2^32.
-    uint64_t num = (uint64_t)sys_clk * 256u;
-    uint64_t den = (uint64_t)sample_freq * multiplier;
-    uint32_t divider = (uint32_t)(num / den);
+    // CLK_GPOUTn 24.8 divider = sys / (Fs * multiplier), taken from the shared
+    // base by exact scaling (audio_clock_div.h); an independently truncated
+    // sys*256/(Fs*mult) lands one LSB (~144 ppm at 44.1 kHz) off BCK.
+    uint32_t divider = audio_base_divider_16_8(sample_freq) * (256u / multiplier);
 
     printf("MCK divider 0x%x/256 (%u.%u) for %d Hz × %u = %u Hz (CLK_GPOUTn)\n",
            (uint)divider, (uint)(divider >> 8), (uint)(divider & 0xff),
@@ -1205,22 +1145,6 @@ uint8_t audio_i2s_mck_get_pin(void) {
 
 bool audio_i2s_mck_is_enabled(void) {
     return mck_running;
-}
-
-I2S_TIME_CRITICAL
-void audio_i2s_mck_set_divider(uint32_t div_24_8) {
-    // Servo path — bypasses the Fs × multiplier math.  Same hot-reload
-    // mechanics as update_frequency(): if running, write the new divider
-    // glitchlessly; otherwise stash it for the next enable.
-    if (mck_pin_current == 0xFFu) return;
-    assert(div_24_8 < 0x1000000);
-    mck_div_24_8 = div_24_8;
-    if (mck_running) {
-        clock_gpio_init_int_frac8(mck_pin_current,
-                                  CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS,
-                                  div_24_8 >> 8u,
-                                  (uint8_t)(div_24_8 & 0xFFu));
-    }
 }
 
 void audio_i2s_mck_apply_state(uint pin, bool enabled,

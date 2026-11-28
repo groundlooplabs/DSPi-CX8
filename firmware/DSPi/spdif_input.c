@@ -13,11 +13,13 @@
 #include "spdif_input.h"
 #include "audio_input.h"
 #include "audio_pipeline.h"
+#include "input_capture_arena.h"
 #include "config.h"
 #include "dsp_pipeline.h"
 #include "usb_audio.h"
 #include "spdif_rx.h"
 
+#include "hardware/irq.h"
 #include "hardware/sync.h"
 #include "hardware/clocks.h"
 #include "hardware/pio.h"
@@ -37,11 +39,15 @@
 
 // Clock servo: rate-based + proportional fill trim (mirrors USB feedback controller).
 // The divider math and PIO/MCK writes live in input_servo.c (shared with the
-// ADAT input's slave clock mode); this module owns lock gating, rate limiting,
-// and the library's rate measurement.
-// With output prefill at 50% (8 buffers), worst-case PIO quantization drift
-// (~156 ppm at 96kHz) takes ~19s to exhaust headroom, so gentle gains suffice.
-#define SERVO_UPDATE_INTERVAL 1000      // Main loop iterations between servo updates (~20ms)
+// ADAT input's slave clock mode); this module owns lock gating, rate limiting
+// (INPUT_SERVO_TICK_US), and the library's rate measurement.
+
+// Rate = decoded blocks between two IRQ-timestamped anchors (spdif_rx_get_block_ref);
+// the library's samp_freq_actual carries 100+ ppm of IRQ jitter. Outputs only start
+// after spdif_input_seed_servo() has stepped the VCXO from a window of at least
+// SERVO_LONG_MIN_US, so the servo never runs on a shorter one. See "Clock Servo".
+#define SERVO_LONG_MIN_US   500000ull   // min anchor span (~10 ppm at 5 us IRQ jitter)
+#define SERVO_LONG_HALF_US  8000000ull  // anchor rotation half-period
 
 // ============================================================================
 // STATE
@@ -64,12 +70,22 @@ static uint8_t spdif_lock_count = 0;
 static uint8_t spdif_loss_count = 0;
 
 // Clock servo state
-static uint32_t servo_skip_counter = 0;
+static uint32_t servo_tick_last_us = 0;
+// Set by spdif_input_suspend(): the VCXO keeps its trim until the next start or stop.
+static bool     spdif_trim_held = false;
+static uint64_t servo_long_us[2];       // dual-anchor timestamps
+static uint32_t servo_long_blocks[2];   // dual-anchor decoded-block counts
+static bool     servo_long_valid = false;
+static float    servo_hz_long = 0.0f;   // count-based long-window rate
+#if DSPI_CLOCK_DIAG
+static uint32_t servo_long_span_ms = 0; // last long-window anchor span (ms)
+#endif
 
-// Debounce: after lock, wait this many main-loop polls with sufficient
-// FIFO fill before declaring ready to unmute
-static uint32_t lock_debounce_polls = 0;
-#define LOCK_DEBOUNCE_THRESHOLD  8  // ~8 polls ≈ a few ms at main loop rate
+// After lock, let the FIFO build before reading it. Timed rather than counted
+// in polls: the poll runs at every main-loop delivery point.
+#define LOCK_DEBOUNCE_US  2000u
+static uint32_t lock_time_us = 0;
+static bool     lock_debounced = false;
 
 // ============================================================================
 // RATE MAPPING
@@ -118,20 +134,31 @@ static void __not_in_flash_func(on_lost_stable_callback)(void) {
 // ============================================================================
 
 
-// Cached base dividers (16.8 fixed-point, same format as the SPDIF TX library).
-// Set once when lock is acquired; servo applies fractional adjustments to these.
-static uint32_t spdif_tx_base_divider = 0;  // sys_clk / sample_freq
-static uint32_t i2s_tx_base_divider = 0;    // sys_clk * 2 / sample_freq
+// Re-anchor the long-window rate measurement. Call when lock is (re)acquired;
+// the library republishes the {count, time} pair every block IRQ.
+static void servo_meas_arm(void) {
+    uint32_t blocks;
+    uint64_t t_us;
+    spdif_rx_get_block_ref(&blocks, &t_us);
+    servo_long_us[0] = servo_long_us[1] = t_us;
+    servo_long_blocks[0] = servo_long_blocks[1] = blocks;
+    servo_long_valid = false;
+    servo_hz_long = 0.0f;
+}
 
-// Compute and cache the base dividers for all output types at a given sample rate.
-static void servo_cache_base_dividers(uint32_t sample_freq) {
-    uint32_t sys_clk = clock_get_hz(clk_sys);
-    // SPDIF TX: divider = sys_clk / sample_freq (16.8 fixed-point)
-    spdif_tx_base_divider = sys_clk / sample_freq +
-                            (sys_clk % sample_freq != 0);
-    // I2S TX: divider = sys_clk * 2 / sample_freq (ceiling division, matches I2S library)
-    uint64_t i2s_num = (uint64_t)sys_clk * 2;
-    i2s_tx_base_divider = (uint32_t)((i2s_num + sample_freq - 1) / sample_freq);
+// Rate over [anchor 0, newest block]; false until the span reaches SERVO_LONG_MIN_US.
+static bool servo_meas_long(float *hz) {
+    uint32_t blocks;
+    uint64_t t_us;
+    spdif_rx_get_block_ref(&blocks, &t_us);
+    uint64_t span = t_us - servo_long_us[0];
+#if DSPI_CLOCK_DIAG
+    servo_long_span_ms = (uint32_t)(span / 1000u);
+#endif
+    if (span < SERVO_LONG_MIN_US) return false;
+    *hz = (float)(blocks - servo_long_blocks[0]) * (float)(SPDIF_BLOCK_SIZE / 2) *
+          1e6f / (float)span;
+    return true;
 }
 
 // ============================================================================
@@ -140,11 +167,17 @@ static void servo_cache_base_dividers(uint32_t sample_freq) {
 
 void spdif_input_init(void) {
     spdif_state = SPDIF_INPUT_INACTIVE;
+    // The receiver's DMA IRQ must preempt its own decode-timeout alarm
+    // (default priority); see _spdif_rx_common_end.
+    irq_set_priority(DMA_IRQ_0 + PICO_SPDIF_RX_DMA_IRQ, PICO_HIGHEST_IRQ_PRIORITY);
 }
 
 void spdif_input_start(void) {
     // Guard against double-start (would panic on resource re-claim)
     if (spdif_state != SPDIF_INPUT_INACTIVE) return;
+
+    // The library's FIFO is in the shared input-capture arena.
+    input_arena_claim(INPUT_ARENA_SPDIF);
 
     // PIO SM assignment:
     //   RP2040: PIO1 SM2 (SM0=PDM, SM1=MCK occupied)
@@ -172,11 +205,6 @@ void spdif_input_start(void) {
     spdif_rx_set_callback_on_stable(on_stable_callback);
     spdif_rx_set_callback_on_lost_stable(on_lost_stable_callback);
 
-    // Hold the SPDIF TX library's DMA IRQ refcount so that
-    // audio_spdif_set_enabled(false) during pipeline resets doesn't
-    // disable the entire DMA_IRQ_1 line while we still need it.
-    audio_spdif_irq_refcount_adjust(PICO_SPDIF_RX_DMA_IRQ, +1);
-
     spdif_rx_start(&cfg);
 
     spdif_state = SPDIF_INPUT_ACQUIRING;
@@ -185,32 +213,44 @@ void spdif_input_start(void) {
     spdif_rx_stable_flag = false;
     spdif_rx_lost_flag = false;
     spdif_rx_detected_rate = 0;
-    servo_skip_counter = 0;
-    spdif_tx_base_divider = 0;
-    i2s_tx_base_divider = 0;
-    input_servo_reset();  // force a full divider rewrite after (re)lock
-    lock_debounce_polls = 0;
+    servo_tick_last_us = time_us_32();
+    servo_long_valid = false;  // real re-anchor happens at lock (servo_meas_arm)
+    // A resume after spdif_input_suspend() keeps the trim; the lock seed replaces it.
+    if (!spdif_trim_held) input_servo_reset();
+    spdif_trim_held = false;
+    lock_debounced = false;
 
     printf("SPDIF RX: started on GPIO %u\n", spdif_active_data_pin);
 }
 
-void spdif_input_stop(void) {
-    if (spdif_state != SPDIF_INPUT_INACTIVE) {
-        spdif_rx_end();
-        // Release the DMA IRQ refcount hold we took in start()
-        audio_spdif_irq_refcount_adjust(PICO_SPDIF_RX_DMA_IRQ, -1);
-        // The library's teardown leaves the pad muxed to PIO input; reset it
-        // so a pin/input switch actually frees the old GPIO (mirrors
-        // i2s_input_stop).
-        if (spdif_active_data_pin != 0xFF) {
-            gpio_set_function(spdif_active_data_pin, GPIO_FUNC_NULL);
-            gpio_set_dir(spdif_active_data_pin, GPIO_IN);
-            spdif_active_data_pin = 0xFF;
-        }
-        spdif_state = SPDIF_INPUT_INACTIVE;
-        spdif_rx_detected_rate = 0;
-        printf("SPDIF RX: stopped\n");
+static void spdif_input_halt(void) {
+    spdif_rx_end();
+    // The library's teardown leaves the pad muxed to PIO input; reset it
+    // so a pin/input switch actually frees the old GPIO (mirrors
+    // i2s_input_stop).
+    if (spdif_active_data_pin != 0xFF) {
+        gpio_set_function(spdif_active_data_pin, GPIO_FUNC_NULL);
+        gpio_set_dir(spdif_active_data_pin, GPIO_IN);
+        spdif_active_data_pin = 0xFF;
     }
+    spdif_state = SPDIF_INPUT_INACTIVE;
+    spdif_rx_detected_rate = 0;
+    input_arena_release(INPUT_ARENA_SPDIF);
+    printf("SPDIF RX: stopped\n");
+}
+
+void spdif_input_stop(void) {
+    bool active = (spdif_state != SPDIF_INPUT_INACTIVE);
+    if (active) spdif_input_halt();
+    // Also parks a trim an earlier suspend held, so leaving S/PDIF always ends at nominal.
+    if (active || spdif_trim_held) input_servo_reset();
+    spdif_trim_held = false;
+}
+
+void spdif_input_suspend(void) {
+    if (spdif_state == SPDIF_INPUT_INACTIVE) return;
+    spdif_input_halt();
+    spdif_trim_held = true;
 }
 
 SpdifInputState spdif_input_get_state(void) {
@@ -238,6 +278,17 @@ bool spdif_input_check_rate_change(void) {
 // MAIN-LOOP POLL (called every iteration when SPDIF is active input)
 // ============================================================================
 
+void spdif_input_discard_queued(void) {
+    if (spdif_state != SPDIF_INPUT_LOCKED) return;
+    uint32_t left = spdif_rx_get_fifo_count_live() & ~1u;
+    uint32_t *buf;
+    while (left) {   // at most two reads: the FIFO wraps once
+        uint32_t n = spdif_rx_read_fifo_live(&buf, left);
+        if (n == 0) break;
+        left -= n;
+    }
+}
+
 DSP_TIME_CRITICAL
 uint32_t spdif_input_poll(void) {
     if (spdif_state == SPDIF_INPUT_INACTIVE)
@@ -249,8 +300,8 @@ uint32_t spdif_input_poll(void) {
         if (spdif_loss_count < 255) spdif_loss_count++;
         spdif_state = SPDIF_INPUT_RELOCKING;
         spdif_rx_detected_rate = 0;
-        servo_skip_counter = 0;
-        lock_debounce_polls = 0;
+        servo_tick_last_us = time_us_32();
+        lock_debounced = false;
         // Muting is handled by the main loop (sets preset_loading flag)
         return 0;
     }
@@ -258,9 +309,20 @@ uint32_t spdif_input_poll(void) {
     // --- Handle lock acquisition event ---
     if (spdif_rx_stable_flag) {
         spdif_rx_stable_flag = false;
+
+        // Stable-then-lost between polls leaves both flags set, and the lost
+        // branch above runs first; do not re-enter LOCKED on a dead receiver.
+        if (spdif_rx_get_state() != SPDIF_RX_STATE_STABLE) {
+            spdif_state = SPDIF_INPUT_RELOCKING;
+            return 0;
+        }
         if (spdif_lock_count < 255) spdif_lock_count++;
 
-        uint32_t rate = spdif_rx_detected_rate;
+        // Read the rate from the library, not the IRQ-written copy: a
+        // lost-then-stable pair between polls has just zeroed that copy, and
+        // a 0 here would hold RELOCKING until the next loss.
+        uint32_t rate = spdif_freq_to_hz(spdif_rx_get_samp_freq());
+        spdif_rx_detected_rate = rate;
         if (rate == 0 || !is_supported_rate(rate)) {
             // Unsupported rate — stay in relocking, output muted
             spdif_state = SPDIF_INPUT_RELOCKING;
@@ -269,9 +331,10 @@ uint32_t spdif_input_poll(void) {
 
         // Prepare for locked state
         spdif_state = SPDIF_INPUT_LOCKED;
-        servo_skip_counter = 0;
-        servo_cache_base_dividers(rate);
-        lock_debounce_polls = 0;
+        servo_tick_last_us = time_us_32();
+        servo_meas_arm();
+        lock_time_us = time_us_32();
+        lock_debounced = false;
 
         // Rate change will be handled by main loop via spdif_input_check_rate_change()
         return 0;
@@ -281,20 +344,27 @@ uint32_t spdif_input_poll(void) {
     if (spdif_state != SPDIF_INPUT_LOCKED)
         return 0;
 
-    // Lock debounce: wait for FIFO to build up before processing
-    if (lock_debounce_polls < LOCK_DEBOUNCE_THRESHOLD) {
-        lock_debounce_polls++;
-        return 0;
+    if (!lock_debounced) {
+        if (time_us_32() - lock_time_us < LOCK_DEBOUNCE_US) return 0;
+        lock_debounced = true;
     }
 
     // --- Read FIFO and feed pipeline ---
-    uint32_t fifo_count = spdif_rx_get_fifo_count();
-    // Need at least one stereo pair (2 subframes)
-    if (fifo_count < 2)
-        return 0;
+    // Live-tail read (ADAT-ring style): count and consume the words the
+    // in-flight DMA block transfer has already written, not just completed
+    // blocks. Block-granular release (384 subframes = 4 consumer buffers in
+    // one poll, every 4 ms at 48 kHz) made the consumer fill sawtooth across
+    // 4 buffers at block rate even with a perfectly stable servo; word-
+    // granular delivery moves the fill smoothly like the ADAT DMA ring does.
+    uint32_t fifo_count = spdif_rx_get_fifo_count_live();
 
-    // Read up to 192 stereo samples per poll (matching buf_l/buf_r size)
-    uint32_t max_subframes = 192 * 2;  // 192 stereo samples = 384 subframes
+    // Batch per the latency option (process_input_block() has a fixed per-call
+    // cost: sliver-sized calls measured 54% CPU0 at 48 kHz, against 9% at 1 ms),
+    // and at most one block per call; see producer_block_bounds().
+    uint32_t min_frames, max_frames = producer_block_bounds(&min_frames);
+    if (max_frames == 0 || fifo_count < min_frames * 2u)
+        return 0;
+    uint32_t max_subframes = max_frames * 2u;
     uint32_t need = fifo_count;
     if (need > max_subframes) need = max_subframes;
     need &= ~1u;  // Round down to stereo pairs
@@ -314,7 +384,7 @@ uint32_t spdif_input_poll(void) {
 
     while (got < need) {
         uint32_t *buf;
-        uint32_t n = spdif_rx_read_fifo(&buf, need - got);
+        uint32_t n = spdif_rx_read_fifo_live(&buf, need - got);
         if (n == 0) break;  // Underrun or wrap boundary
 
         for (uint32_t i = 0; i + 1 < n; i += 2) {
@@ -355,21 +425,62 @@ uint32_t spdif_input_poll(void) {
 
 DSP_TIME_CRITICAL
 void spdif_input_update_clock_servo(void) {
-    if (spdif_state != SPDIF_INPUT_LOCKED || spdif_tx_base_divider == 0)
+    if (spdif_state != SPDIF_INPUT_LOCKED)
         return;
 
-    // Rate-limit: crystal drift is slow (ppm), no need to run every iteration.
-    if (++servo_skip_counter < SERVO_UPDATE_INTERVAL) return;
-    servo_skip_counter = 0;
+    // Hold off until the deferred rate change has landed: the servo's ppm
+    // feed-forward is computed against the nominal divider for the CURRENT
+    // pipeline rate, which is wrong until it matches the detected rate.
+    if (spdif_rx_detected_rate == 0 || spdif_rx_detected_rate != audio_state.freq)
+        return;
 
-    // Rate measurement: the library's measured actual input sample rate.
-    // No IIR needed; the library already averages over 8 blocks (~32ms at
-    // 48kHz). Divider math and PIO/MCK writes are shared (input_servo.c).
-    input_servo_apply(spdif_rx_get_samp_freq_actual());
+    // Signal-loss pending but not yet processed by the poll (the flag is set
+    // from IRQ, so it can land between this iteration's poll and servo
+    // calls). The newest decoded blocks may then be partial or corrupt and
+    // the FIFO is draining; skip rather than servo on either. The poll drops
+    // lock on the next iteration.
+    if (spdif_rx_lost_flag) return;
+
+    // Rate-limit: crystal drift is slow (ppm), no need to run every iteration.
+    if (!input_servo_tick_due(&servo_tick_last_us)) return;
+
+    // Dual-anchor rotation (adat_input.c pattern). A lock drop re-arms the
+    // anchors, so counts never span a library block_count reset.
+    uint32_t blocks;
+    uint64_t t_us;
+    spdif_rx_get_block_ref(&blocks, &t_us);
+    if (t_us - servo_long_us[1] >= SERVO_LONG_HALF_US) {
+        servo_long_us[0] = servo_long_us[1];
+        servo_long_blocks[0] = servo_long_blocks[1];
+        servo_long_us[1] = t_us;
+        servo_long_blocks[1] = blocks;
+    }
+    float hz;
+    if (!servo_meas_long(&hz)) return;
+    servo_hz_long = hz;
+    servo_long_valid = true;
+
+    // Servo terms and VCXO actuation are shared (input_servo.c).
+    input_servo_apply(servo_hz_long, 0);
 }
 
-uint32_t spdif_input_current_tx_divider(void) {
-    return (spdif_state == SPDIF_INPUT_LOCKED) ? input_servo_current_divider() : 0;
+bool spdif_input_seed_ready(void) {
+    float hz;
+    return spdif_state == SPDIF_INPUT_LOCKED && !spdif_rx_lost_flag &&
+           spdif_rx_detected_rate != 0 && servo_meas_long(&hz);
+}
+
+void spdif_input_seed_servo(void) {
+    float hz;
+    if (!spdif_input_seed_ready() || !servo_meas_long(&hz)) return;
+    if (!input_servo_seed(hz, spdif_rx_detected_rate)) return;
+    servo_hz_long = hz;
+    servo_long_valid = true;
+}
+
+uint32_t spdif_input_measured_rate_mhz(void) {
+    if (spdif_state != SPDIF_INPUT_LOCKED || !servo_long_valid) return 0;
+    return (uint32_t)((double)servo_hz_long * 1000.0 + 0.5);
 }
 
 // ============================================================================
@@ -386,7 +497,14 @@ void spdif_input_get_status(SpdifRxStatusPacket *out) {
 
     if (spdif_state != SPDIF_INPUT_INACTIVE) {
         out->parity_errors = spdif_rx_get_parity_err_count();
-        uint32_t fifo_count = spdif_rx_get_fifo_count();
+        // Live count: with live-tail consumption the completed-block count
+        // reads ~0 permanently, which would make this stat meaningless. Only
+        // probe the DMA while LOCKED; during acquisition the channels may be
+        // running the library's capture phase into a different buffer and the
+        // in-flight probe would report garbage.
+        uint32_t fifo_count = (spdif_state == SPDIF_INPUT_LOCKED)
+                                  ? spdif_rx_get_fifo_count_live()
+                                  : spdif_rx_get_fifo_count();
         out->fifo_fill_pct = (uint16_t)((fifo_count * 100u) / SPDIF_RX_FIFO_SIZE);
     }
 
@@ -414,3 +532,11 @@ void spdif_input_get_channel_status(uint8_t *out_24_bytes) {
         memset(out_24_bytes, 0, 24);
     }
 }
+
+#if DSPI_CLOCK_DIAG
+void spdif_input_get_servo_diag(SpdifServoDiag *out) {
+    out->hz_long    = servo_hz_long;
+    out->which_long = servo_long_valid;
+    out->span_ms    = servo_long_span_ms;
+}
+#endif

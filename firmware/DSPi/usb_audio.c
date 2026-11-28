@@ -15,7 +15,6 @@
 #include <math.h>
 
 #include "pico/stdlib.h"
-#include "pico/audio.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "hardware/sync.h"
@@ -35,6 +34,7 @@
 
 #include "usb_audio.h"
 #include "audio_pipeline.h"
+#include "output_latency.h"
 #include "adat_output.h"
 #include "usb_descriptors.h"
 #include "dsp_pipeline.h"
@@ -125,6 +125,7 @@ static usb_audio_ring_t __not_in_flash("audio_ring") audio_ring;
 // local) so it can be reset to 0 on stream lifecycle transitions in
 // as_set_alternate() and usb_audio_flush_ring().
 static volatile uint32_t audio_ring_last_push_us = 0;
+volatile uint32_t usb_audio_worst_packet_gap_us = 0;
 
 // Deferred fire-and-forget flash SET commands.
 // Separate pending flags per command type prevent cross-command clobbering.
@@ -144,6 +145,11 @@ uint8_t flash_set_startup_slot = 0;
 volatile bool flash_set_output_config_mode_pending = false;
 uint8_t flash_set_output_config_mode_val = 0;
 volatile bool flash_save_output_config_pending = false;
+
+// Deferred output latency change: flash write plus a synchronized restart of
+// every output at the new ring fill target (main loop).
+volatile bool flash_set_output_latency_pending = false;
+uint8_t flash_set_output_latency_id = OUTPUT_LATENCY_DEFAULT;
 
 // Deferred master_volume_mode directory update (flash write must happen on main loop)
 volatile bool flash_set_master_volume_mode_pending = false;
@@ -184,7 +190,7 @@ volatile uint8_t ctrl_i2c_last_status = PIN_CONFIG_SUCCESS;
 // context where some of those updates originate.
 volatile bool spdif_rx_pin_change_pending = false;
 
-// 4 KB aligned buffer shared between GET and SET bulk param transfers.
+// Buffer shared by bulk GET/SET param transfers on every control transport.
 uint8_t __attribute__((aligned(4))) bulk_param_buf[WIRE_BULK_BUF_SIZE];
 
 // Per-input-channel preamp gain.  Indexed by input channel (0=USB L, 1=USB R).
@@ -225,12 +231,6 @@ volatile bool notify_master_vol_host_initiated = false;
 
 // Defined in the UAC1 CLASS DRIVER section below.
 static void usb_notify_drain(uint8_t rhport);
-
-// Per-channel gain and mute (legacy 3-channel interface for flash compatibility)
-volatile float channel_gain_db[3] = {0.0f, 0.0f, 0.0f};
-volatile int32_t channel_gain_mul[3] = {32768, 32768, 32768};  // Unity = 2^15
-volatile float channel_gain_linear[3] = {1.0f, 1.0f, 1.0f};
-volatile bool channel_mute[3] = {false, false, false};
 
 // Matrix Mixer State
 MatrixMixer matrix_mixer = {0};
@@ -381,6 +381,12 @@ void usb_notify_master_volume(float db) {
     notify_push_master_volume_v1(db);
 }
 
+// Last UAC1 SET_CUR Volume received while USB was not the input source.  Held
+// here, not in audio_state.volume, so the LCD, Console and preset save never
+// report a volume that is not being applied.
+static int16_t uac1_host_volume;
+static bool uac1_host_volume_pending;
+
 // See header for the contract.  Implementation mirrors audio_set_volume()'s
 // arithmetic (CENTER_VOLUME_INDEX shift, clamp, 8-bit truncation to vol_index)
 // minus the "if (active_input_source != INPUT_SOURCE_USB) return" guard, so
@@ -406,6 +412,7 @@ void update_user_volume(float db) {
 
     int16_t v = (int16_t)lrintf(db * 256.0f);
     audio_state.volume = v;
+    uac1_host_volume_pending = false;  // Latest writer wins over a parked host value
 
     int32_t vol = (int32_t)v + (int32_t)CENTER_VOLUME_INDEX * 256;
     if (vol < 0) vol = 0;
@@ -443,10 +450,9 @@ volatile uint64_t start_time_us = 0;
 volatile bool sync_started = false;
 static volatile uint64_t last_packet_time_us = 0;
 static volatile uint8_t usb_input_bit_depth = 16;
-// Active USB input channel count: 2 for the stereo alts (1/2), or 4/6/8 for the
-// RP2350-only multichannel alts (3/4/5).  Read by the audio pipeline to size the
-// per-input EQ + metering and the matrix, and to bypass the stereo master chain
-// in multichannel mode.  Always 2 on RP2040 (no multichannel alts advertised).
+// Active USB input channel count: 2 (stereo alts 1/2) or 4/6/8
+// (RP2350 alts 3..6). Used by the input-agnostic audio pipeline to
+// select the number of active input channels. Always 2 on RP2040.
 volatile uint8_t usb_input_channels = 2;
 #define AUDIO_GAP_THRESHOLD_US 50000  // 50ms - reset sync if packets stop this long
 
@@ -464,18 +470,9 @@ bool usb_audio_stream_active(void) {
 // (no longer part of the active feedback path).
 volatile uint8_t spdif0_consumer_fill = 0;
 
-// Audio Pools (S/PDIF stereo pairs)
-struct audio_buffer_pool *producer_pool_1 = NULL;  // S/PDIF 1 (Out 1-2)
-struct audio_buffer_pool *producer_pool_2 = NULL;  // S/PDIF 2 (Out 3-4)
-#if PICO_RP2350
-struct audio_buffer_pool *producer_pool_3 = NULL;  // S/PDIF 3 (Out 5-6)
-struct audio_buffer_pool *producer_pool_4 = NULL;  // S/PDIF 4 (Out 7-8)
-#endif
-struct audio_format audio_format_48k = { .format = AUDIO_BUFFER_FORMAT_PCM_S32, .sample_freq = 48000, .channel_count = 2 };
-
-// Legacy aliases
-#define producer_pool producer_pool_1
-#define sub_producer_pool producer_pool_2
+// Rate every output slot SM is programmed at; written only by
+// perform_rate_change(), read when a slot is set up.
+uint32_t output_rate_hz = 48000;
 
 // ----------------------------------------------------------------------------
 // VOLUME
@@ -531,23 +528,85 @@ void apply_vol_index_to_audio(uint8_t vol_index) {
     }
 }
 
-void audio_set_volume(int16_t volume) {
-    // Always record the host's last-set value so GET_CUR round-trips correctly
-    // — Windows compares what it read back against what it last wrote.
+bool audio_set_volume(int16_t volume) {
+    // Host volume is inert on non-USB inputs: park it for GET_CUR round-trips
+    // and for audio_thaw_host_volume() on the next switch to USB.
+    if (active_input_source != INPUT_SOURCE_USB) {
+        uac1_host_volume = volume;
+        uac1_host_volume_pending = true;
+        return false;
+    }
     audio_state.volume = volume;
-
-    // Host volume control is inert when USB isn't the DSP input source.  The
-    // SPDIF→USB transition in the input-source switch handler calls
-    // audio_set_volume(audio_state.volume) to thaw the cached value into the
-    // live gain path.  When SPDIF is selected, LG Sound Sync (if active) owns
-    // vol_mul instead — see lg_sound_sync.c.
-    if (active_input_source != INPUT_SOURCE_USB) return;
+    uac1_host_volume_pending = false;
 
     volume += CENTER_VOLUME_INDEX * 256;
     if (volume < 0) volume = 0;
     if (volume >= (CENTER_VOLUME_INDEX + 1) * 256) volume = (CENTER_VOLUME_INDEX + 1) * 256 - 1;
     apply_vol_index_to_audio((uint8_t)(((uint16_t)volume) >> 8u));
+    return true;
 }
+
+void audio_thaw_host_volume(void) {
+    if (!uac1_host_volume_pending) return;
+    update_user_volume((float)uac1_host_volume / 256.0f);
+}
+
+#if PICO_RP2350
+// Alias-safe 32-bit view of the byte-backed USB ring slots.
+typedef uint32_t usb_s24_word_t __attribute__((may_alias));
+
+// Unpack four consecutive packed little-endian signed 24-bit PCM samples.
+// 12 input bytes -> four float samples. The caller assigns channel meaning:
+// stereo = L0,R0,L1,R1; 4ch = C0,C1,C2,C3.
+// `in` must be 4-byte aligned; USB ring slots and 12-byte strides guarantee it.
+static inline __attribute__((always_inline))
+void unpack_s24x4(const usb_s24_word_t *in,
+                  float *s0, float *s1, float *s2, float *s3) {
+    int32_t i0 = (int32_t)in[0];
+    int32_t i1 = (int32_t)in[1];
+    int32_t i2 = (int32_t)in[2];
+    int32_t temp;
+    float f0, f1, f2, f3;
+
+    __asm__ volatile (
+        "sbfx %[TEMP], %[I0], #0, #24\n\t"
+        "vmov %[S0], %[TEMP]\n\t"
+        "vcvt.f32.s32 %[S0], %[S0]\n\t"
+
+        "sxth %[TEMP], %[I1]\n\t"
+        "lsl %[TEMP], %[TEMP], #8\n\t"
+        "asr %[I0], %[I0], #24\n\t"
+        "bfi %[TEMP], %[I0], #0, #8\n\t"
+        "vmov %[S1], %[TEMP]\n\t"
+        "vcvt.f32.s32 %[S1], %[S1]\n\t"
+
+        "asr %[TEMP], %[I1], #8\n\t"
+        "bfi %[TEMP], %[I2], #24, #8\n\t"
+        "asr %[TEMP], %[TEMP], #8\n\t"
+        "vmov %[S2], %[TEMP]\n\t"
+        "vcvt.f32.s32 %[S2], %[S2]\n\t"
+
+        "asr %[TEMP], %[I2], #8\n\t"
+        "vmov %[S3], %[TEMP]\n\t"
+        "vcvt.f32.s32 %[S3], %[S3]\n\t"
+
+        : [S0] "=w" (f0),
+          [S1] "=w" (f1),
+          [S2] "=w" (f2),
+          [S3] "=w" (f3),
+          [TEMP] "=&r" (temp),
+          [I0] "+&r" (i0)
+        : [I1] "r" (i1),
+          [I2] "r" (i2)
+    );
+
+    *s0 = f0;
+    *s1 = f1;
+    *s2 = f2;
+    *s3 = f3;
+}
+#endif
+
 
 // ----------------------------------------------------------------------------
 // USB-specific wrapper: byte decode + gap detection, then pipeline
@@ -557,10 +616,18 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
     // USB format snapshot
     const uint8_t bit_depth = usb_input_bit_depth;  // snapshot once — avoid double-read of volatile
     const uint8_t channels  = usb_input_channels;   // 2 (stereo alts) or 4/6/8 (multichannel alts)
-    // Multichannel alts are always 16-bit; stereo alts are 16- or 24-bit.
-    uint32_t bytes_per_frame = (channels > NUM_STEREO_INPUTS)
-                                   ? (uint32_t)channels * 2
-                                   : (bit_depth == 24) ? 6 : 4;
+
+#if PICO_RP2350
+    // The only advertised 24-bit formats are stereo and 4-channel.
+    // Reject any future/invalid combination before touching stream state.
+    if (bit_depth == 24 &&
+        channels != NUM_STEREO_INPUTS &&
+        channels != 4) {
+        return;
+    }
+#endif
+
+    uint32_t bytes_per_frame = (uint32_t)channels * (bit_depth / 8u);
     uint32_t sample_count = data_len / bytes_per_frame;
     // Clamp to the fixed decode-buffer depth.  The iso OUT EP is armed for
     // AUDIO_EP_MAX_PKT (788 on RP2350 to fit 8-channel frames); a conformant
@@ -591,12 +658,66 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
     // PASS 1: USB byte decode → buf_l/buf_r + preamp
 #if PICO_RP2350
     {
-        if (channels > NUM_STEREO_INPUTS) {
-            // Multichannel USB input (4/6/8 ch, 48 kHz / 16-bit).  Frame layout
+        if (bit_depth == 24) {
+            const usb_s24_word_t *in = (const usb_s24_word_t *)data;
+            const float inv_8388608 = 1.0f / 8388608.0f;
+
+            if (channels == 4) {
+                // One 4-channel S24 frame is exactly 12 bytes, matching one
+                // unpack_s24x4() operation.
+                const float gain0 = inv_8388608 * global_preamp_linear[0];
+                const float gain1 = inv_8388608 * global_preamp_linear[1];
+                const float gain2 = inv_8388608 * global_preamp_linear[2];
+                const float gain3 = inv_8388608 * global_preamp_linear[3];
+
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    float s0, s1, s2, s3;
+                    unpack_s24x4(in, &s0, &s1, &s2, &s3);
+                    in += 3;  // 3 x 32-bit = 12 bytes
+
+                    buf_l[i]         = s0 * gain0;
+                    buf_r[i]         = s1 * gain1;
+                    buf_in_ext[0][i] = s2 * gain2;
+                    buf_in_ext[1][i] = s3 * gain3;
+                }
+            } else {
+                // Stereo: each 12-byte unpack contains two L/R frames.
+                const float gain_l = inv_8388608 * global_preamp_linear[0];
+                const float gain_r = inv_8388608 * global_preamp_linear[1];
+                uint32_t i = 0;
+
+                for (; i + 1 < sample_count; i += 2) {
+                    float s0, s1, s2, s3;
+                    unpack_s24x4(in, &s0, &s1, &s2, &s3);
+                    in += 3;
+
+                    buf_l[i]     = s0 * gain_l;
+                    buf_r[i]     = s1 * gain_r;
+                    buf_l[i + 1] = s2 * gain_l;
+                    buf_r[i + 1] = s3 * gain_r;
+                }
+
+                // A stereo USB packet can contain an odd number of frames.
+                // Decode the final 6 bytes without reading past the packet.
+                if (i < sample_count) {
+                    const uint8_t *p = (const uint8_t *)in;
+                    uint32_t raw_l = (uint32_t)p[0]
+                                   | ((uint32_t)p[1] << 8)
+                                   | ((uint32_t)p[2] << 16);
+                    uint32_t raw_r = (uint32_t)p[3]
+                                   | ((uint32_t)p[4] << 8)
+                                   | ((uint32_t)p[5] << 16);
+                    int32_t sample_l = (int32_t)(raw_l ^ 0x800000u) - 0x800000;
+                    int32_t sample_r = (int32_t)(raw_r ^ 0x800000u) - 0x800000;
+
+                    buf_l[i] = (float)sample_l * gain_l;
+                    buf_r[i] = (float)sample_r * gain_r;
+                }
+            }
+        } else if (channels > NUM_STEREO_INPUTS) {
+            // Multichannel USB input (4/6/8 ch, 48 kHz / 16-bit). Frame layout
             // is c0,c1,...,c(N-1) interleaved (stride = channels); channels 0/1
-            // land in buf_l/buf_r (the shared stereo bus), channels 2..N-1 in
-            // buf_in_ext.  Per-channel preamp applied here; the stereo master
-            // chain is bypassed downstream (process_input_block multichannel).
+            // land in buf_l/buf_r, channels 2..N-1 in buf_in_ext.
             const int16_t *in = (const int16_t *)data;
             const float inv_32768 = 1.0f / 32768.0f;
             float gain[NUM_INPUT_CHANNELS];
@@ -609,93 +730,6 @@ static void __not_in_flash_func(process_audio_packet)(const uint8_t *data, uint1
                 for (int c = NUM_STEREO_INPUTS; c < channels; c++)
                     buf_in_ext[c - NUM_STEREO_INPUTS][i] =
                         (float)frame[c] * gain[c];
-            }
-        } else if (bit_depth == 24) {
-            //     input 32 bit word to 24 bit output packing
-            //        in0     in1      in2
-            //     +-------+-------+-------+
-            //       (beware of l-endian)
-            //     +-----+-----+-----+-----+
-            //        l1    r1    l2    r2
-
-            const uint32_t *in = (const uint32_t *)data;
-            float *out_l = &buf_l[0], *out_r = &buf_r[0];
-            const float inv_8388608 = 1.0f / 8388608.0f;
-            const float gain_l = inv_8388608 * global_preamp_linear[0];
-            const float gain_r = inv_8388608 * global_preamp_linear[1];
-
-            //unpack 3 32bit words into 4 24 bit l,r,l,r samples
-            for (uint32_t i = 0; i < sample_count/2; i++) {
-                int32_t i0 = *in++;
-                int32_t i1 = *in++;
-                int32_t i2 = *in++;
-                int32_t temp;
-                float l1, l2, r1, r2;
-
-                __asm__ volatile (
-                    "sbfx %[TEMP], %[I0], #0, #24\n\t"  //sign extend i0[23:0] to 32 bits
-                    "vmov %[L1], %4\n\t"
-                    "vcvt.f32.s32 %[L1], %[L1]\n\t"     // l1 result
-
-                    "sxth %[TEMP], %[I1]\n\t"           // extract and sign extend halfword i1[15:0]
-                    "lsl %[TEMP], %[TEMP], #8\n\t"      // shift left 8 bits
-                    "asr %[I0], %[I0], #24\n\t"         // shift i0 right 24 bits
-                    "bfi %[TEMP], %[I0], #0, #8\n\t"    // insert i0[7:0] into temp[7:0]
-                    "vmov %[R1], %[TEMP]\n\t"
-                    "vcvt.f32.s32 %[R1], %[R1]\n\t"     // r1 result
-
-                    "asr %[TEMP], %[I1], #8\n\t"        // arithmetic shift right 8 bits i1
-                    "bfi %[TEMP], %[I2], #24, #8\n\t"   // copy 8 lsb of i2 into temp[31:24]
-                    "asr %[TEMP], %[TEMP], #8\n\t"      // arithmetic shift right temp left 8
-                    "vmov %[L2], %[TEMP]\n\t"
-                    "vcvt.f32.s32 %[L2], %[L2]\n\t"     // l2 result
-
-                    "asr %[TEMP], %[I2], #8\n\t"        // arithmetic shift right i2[31:8] by 8 into temp
-                    "vmov %[R2], %[TEMP]\n\t"
-                    "vcvt.f32.s32 %[R2], %[R2]\n\t"     // r2 result
-
-                    : [L1] "=w" (l1),
-                    [R1] "=w" (r1),
-                    [L2] "=w" (l2),
-                    [R2] "=w" (r2),
-                    [TEMP] "=&r" (temp)
-                    : [I0] "r" (i0),
-                    [I1] "r" (i1),
-                    [I2] "r" (i2)
-                );
-
-                *out_l++ = l1 * gain_l;
-                *out_l++ = l2 * gain_l;
-                *out_r++ = r1 * gain_r;
-                *out_r++ = r2 * gain_r;
-            }
-            //if sample count is not divisible by 2 pick up the remaining l,r sample
-            if(sample_count % 2) {
-                int32_t i0 = *in++;
-                int32_t i1 = *in++;
-                int32_t temp;
-                float l1, r1;
-
-                __asm__ volatile (
-                    "sbfx %[TEMP], %[I0], #0, #24\n\t"  //sign extend i0[23:0] to 32 bits
-                    "vmov %[L1], %[TEMP]\n\t"
-                    "vcvt.f32.s32 %[L1], %[L1]\n\t"     // l1 result
-
-                    "sxth %[TEMP], %[I1]\n\t"           // extract and sign extend halfword i1[15:0]
-                    "lsl %[TEMP], %[TEMP], #8\n\t"      // shift left 8 bits
-                    "asr %[I0], %[I0], #24\n\t"         // shift i0 right 24 bits
-                    "bfi %[TEMP], %[I0], #0, #8\n\t"    // insert i0[7:0] into temp[7:0]
-                    "vmov %[R1], %[TEMP]\n\t"
-                    "vcvt.f32.s32 %[R1], %[R1]\n\t"     // r1 result
-
-                    : [L1] "=w" (l1),
-                    [R1] "=w" (r1),
-                    [TEMP] "=&r" (temp)
-                    : [I0] "r" (i0),
-                    [I1] "r" (i1)
-                );
-                *out_l++ = l1 * gain_l;
-                *out_r++ = r1 * gain_r;
             }
         } else {
             const int16_t *in = (const int16_t *)data;
@@ -801,7 +835,7 @@ static struct {
     uint8_t ac_itf;
     uint8_t as_itf;
     uint8_t vendor_itf;      // 0xFF = not claimed
-    uint8_t cur_alt;         // Current AS alt setting (0, 1, or 2)
+    uint8_t cur_alt;         // Current AS alt setting (0..6 on RP2350, 0..2 on RP2040)
     bool    ep_data_open;
     bool    ep_fb_open;
     bool    notify_ep_open;  // Interrupt IN EP 0x83 on the vendor interface
@@ -938,7 +972,7 @@ static uint16_t uac1_driver_open(uint8_t rhport, tusb_desc_interface_t const *it
         p_desc += tu_desc_len(p_desc);
     }
 
-    // Walk all AS alt settings (0, 1, 2) and their endpoints.
+    // Walk all AS alt settings and their endpoints.
     // Reserve worst-case DPRAM for the data OUT and feedback IN endpoints.
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
     bool allocated_out = false;
@@ -1004,10 +1038,10 @@ static inline void uac1_arm_feedback(uint8_t rhport) {
     usbd_edpt_xfer(rhport, AUDIO_IN_ENDPOINT, ep_fb_buf, 3);
 }
 
-// Open isochronous endpoints for the specified alt (1..5 on RP2350, 1..2 else).
+// Open isochronous endpoints for the specified alt (1..6 on RP2350, 1..2 else).
 static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
 #if PICO_RP2350
-    if (alt < 1 || alt > 5) return false;   // alts 3/4/5 = 4/6/8-channel input
+    if (alt < 1 || alt > 6) return false;   // alts 3..6 = multichannel input
 #else
     if (alt != 1 && alt != 2) return false;
 #endif
@@ -1052,37 +1086,33 @@ static bool uac1_open_stream_eps(uint8_t rhport, uint8_t alt) {
     return true;
 }
 
-// Drain/arm the interrupt IN endpoint.  Always keeps EP 0x83 armed: if a
-// Drain the notification queue to the bulk IN endpoint.  Follows TinyUSB's
-// recommended pattern (same as HID's tud_hid_n_report):
-//   1. Bail early if no event is pending — bulk IN doesn't need keep-alives.
-//   2. Atomic claim of the EP via usbd_edpt_claim (checks busy && !claimed).
-//   3. Fill the stable TX buffer while holding the claim.
-//   4. usbd_edpt_xfer kicks off the transfer; claim is released on completion.
+// Keep-alive pacing for EP 0x83.  An idle packet goes out only after this long
+// without any packet; see usb_notify_drain.
+#define NOTIFY_IDLE_KEEPALIVE_US 100000u
+
+// When the last packet (event or idle) was armed.  Written from both the main
+// loop and USB IRQ context; a stale read only shifts one keep-alive.
+static uint32_t notify_last_arm_us;
+
+// Drain the notification queue to the bulk IN endpoint with TinyUSB's claim,
+// fill, xfer pattern (as tud_hid_n_report does).  If the EP is busy or claimed
+// elsewhere, the next tick or xfer_cb re-arm tries again.
 //
-// The claim-based pattern eliminates the race window between checking busy
-// and calling usbd_edpt_xfer that our previous code had.  If the EP is
-// currently busy (xfer in flight) or already claimed by another path, claim
-// returns false and we defer to the next tick / xfer_cb re-arm.
+// Events are armed at once.  With nothing queued, a 1-byte idle packet is armed
+// only after NOTIFY_IDLE_KEEPALIVE_US of quiet, and the EP otherwise stays
+// unarmed while the host's read waits.  Re-arming idle packets back to back
+// made the host spin on this bulk endpoint.  This deliberately relaxes the old
+// never-NAK rule; see notification_protocol_v2_spec.md section 3.1.
 static void __not_in_flash_func(usb_notify_drain)(uint8_t rhport) {
     if (!uac1.notify_ep_open) return;
 
-    // Always-armed pattern: keep a transfer in flight on EP 0x83 at all
-    // times.  When the event ring is empty, we arm a 1-byte idle packet
-    // (0x00) instead of bailing.  Reasons:
-    //
-    // 1. macOS IOKit has been observed to drop the first bulk packet
-    //    after a long idle period — the pipe state gets "cold" and the
-    //    first packet after the gap is lost, while subsequent packets
-    //    arrive normally.  Keeping the pipe hot with idle keep-alives
-    //    eliminates this.
-    //
-    // 2. The original firmware descriptor comment documented this intent
-    //    ("device always keeps EP 0x83 armed") but the actual drain bailed
-    //    on empty ring; this change aligns the behavior with the comment.
-    //
-    // The Swift monitor discards 1-byte idle packets (byte 0 == 0x00),
-    // so the user-visible event stream is unaffected.
+    // Nothing to send and a packet went out recently: stay unarmed.  Checked
+    // before the claim so a quiet main-loop pass touches no EP state.
+    if (!notify_has_pending_for(NOTIFY_CONSUMER_USB) &&
+        (uint32_t)(time_us_32() - notify_last_arm_us) < NOTIFY_IDLE_KEEPALIVE_US) {
+        return;
+    }
+
     if (!usbd_edpt_claim(rhport, NOTIFY_IN_ENDPOINT)) {
         // EP already busy/claimed — xfer_cb will re-arm when it completes.
         return;
@@ -1102,7 +1132,8 @@ static void __not_in_flash_func(usb_notify_drain)(uint8_t rhport) {
     }
 
     if (len == 0) {
-        // Ring empty (or unknown event_id).  Arm an idle keep-alive.
+        // Ring empty (or unknown event_id) and the keep-alive interval has
+        // passed.  Arm an idle keep-alive.
         notify_buf[0] = 0x00;
         len = 1;
         consumed_ring_entry = false;
@@ -1115,6 +1146,9 @@ static void __not_in_flash_func(usb_notify_drain)(uint8_t rhport) {
         usbd_edpt_release(rhport, NOTIFY_IN_ENDPOINT);
         return;
     }
+
+    // Any packet, event or idle, restarts the keep-alive interval.
+    notify_last_arm_us = time_us_32();
 
     // Xfer accepted.  Advance the ring tail only if this packet represented
     // a real event; idle keep-alives don't consume ring entries.
@@ -1135,10 +1169,10 @@ static void uac1_close_stream_eps(uint8_t rhport) {
 }
 
 // Apply a new AS alt setting.  Alts: 0 = zero-bw; 1 = 2ch/16; 2 = 2ch/24;
-// and (RP2350 only) 3 = 4ch, 4 = 6ch, 5 = 8ch (all 48 kHz / 16-bit).
+// and (RP2350 only) 3/4/5 = 4/6/8ch 16-bit, 6 = 4ch 24-bit (all 48 kHz).
 static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
 #if PICO_RP2350
-    if (alt > 5) return false;   // alts 3/4/5 = 4/6/8-channel input (RP2350 only)
+    if (alt > 6) return false;   // alts 3..6 = multichannel input (RP2350 only)
 #else
     if (alt > 2) return false;
 #endif
@@ -1150,11 +1184,12 @@ static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
     // pause in the stream and a risk of DCD state desync — bail early.
     if (alt == prev_alt) return true;
 
-    uint8_t  new_bit_depth = (alt == 2) ? 24 : 16;  // only alt 2 is 24-bit
+    uint8_t  new_bit_depth = (alt == 2 || alt == 6) ? 24 : 16;
     uint8_t  new_channels;
     switch (alt) {
 #if PICO_RP2350
-        case 3:  new_channels = 4; break;
+        case 3:
+        case 6:  new_channels = 4; break;
         case 4:  new_channels = 6; break;
         case 5:  new_channels = 8; break;
 #endif
@@ -1198,13 +1233,6 @@ static bool uac1_apply_alt(uint8_t rhport, uint8_t alt) {
 #endif
 
     bool active = (alt > 0);
-    audio_spdif_set_starvation_monitoring(active);
-    audio_i2s_set_starvation_monitoring(active);
-#if PICO_RP2350
-    // ADAT slaves its silence insertion to slot 0's starvation counter while
-    // the stream is active (see adat_output.c).
-    adat_output_set_stream_active(active);
-#endif
     audio_ring_last_push_us = 0;
 
     if (active) {
@@ -1268,7 +1296,7 @@ static bool uac1_handle_fu_get(uint8_t rhport, tusb_control_request_t const *req
             }
             if (cs == UAC1_FU_CTRL_VOLUME) {
                 static int16_t v;
-                v = audio_state.volume;
+                v = uac1_host_volume_pending ? uac1_host_volume : audio_state.volume;
                 return tud_control_xfer(rhport, req, &v, 2);
             }
             break;
@@ -1412,17 +1440,15 @@ static bool uac1_driver_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_cont
                 // same shared field — hosts that watch user_volume.user_volume_db
                 // can attribute the change correctly.
                 notify_set_source(PARAM_SRC_UAC1);
-                audio_set_volume(v);
-                // Mirror update_user_volume()'s emit so v2 hosts see the
-                // OS volume slider move on the same WireBulkParams field
-                // they listen to for vendor-channel writes.  Clamp to the
-                // documented apply range; the dB the listener actually
-                // hears is what the device should report.
-                float notify_db = (float)v / 256.0f;
-                if (notify_db < -(float)CENTER_VOLUME_INDEX) notify_db = -(float)CENTER_VOLUME_INDEX;
-                if (notify_db > 0.0f) notify_db = 0.0f;
-                notify_param_write(offsetof(WireBulkParams, user_volume.user_volume_db),
-                                   sizeof(float), &notify_db);
+                // Notify only when applied, so v2 hosts never show a parked
+                // value.  Clamped to the range the listener actually hears.
+                if (audio_set_volume(v)) {
+                    float notify_db = (float)v / 256.0f;
+                    if (notify_db < -(float)CENTER_VOLUME_INDEX) notify_db = -(float)CENTER_VOLUME_INDEX;
+                    if (notify_db > 0.0f) notify_db = 0.0f;
+                    notify_param_write(offsetof(WireBulkParams, user_volume.user_volume_db),
+                                       sizeof(float), &notify_db);
+                }
                 notify_set_source(PARAM_SRC_UNKNOWN);
             }
         } else if (uac1.pending_recipient == TUSB_REQ_RCPT_ENDPOINT) {
@@ -1480,6 +1506,7 @@ static bool __not_in_flash_func(uac1_driver_xfer_cb)(uint8_t rhport, uint8_t ep_
                 if (gap > 2000 && gap < 50000) {
                     spdif_underruns++;
                 }
+                if (gap > usb_audio_worst_packet_gap_us) usb_audio_worst_packet_gap_us = gap;
             }
             audio_ring_last_push_us = now;
 
@@ -1519,7 +1546,6 @@ static bool __not_in_flash_func(uac1_driver_xfer_cb)(uint8_t rhport, uint8_t ep_
 
 static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_count) {
     (void)rhport;
-    (void)frame_count;
 
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern volatile bool output_type_switch_in_progress;
@@ -1528,30 +1554,39 @@ static void __not_in_flash_func(uac1_driver_sof)(uint8_t rhport, uint32_t frame_
     // inconsistent; reading DMA state could crash).
     if (output_type_switch_in_progress) return;
 
-    volatile uint32_t *p_words_consumed;
-    uint32_t xfer_words;
-    uint8_t dma_ch;
-    uint8_t slot0_type = output_types[0];
+    // Ring path: total DMA words consumed is the unwrapped read pointer,
+    // sample-exact at every SOF (no per-buffer quantization).
+    uint32_t current_total;
     uint32_t rate_shift;
-
-    if (slot0_type == OUTPUT_TYPE_I2S) {
-        audio_i2s_instance_t *inst = i2s_instance_ptrs[0];
-        p_words_consumed = &inst->words_consumed;
-        xfer_words = inst->current_transfer_words;
-        dma_ch = inst->dma_channel;
+    if (output_types[0] == OUTPUT_TYPE_I2S) {
+        current_total = audio_i2s_ring_consumed_words(i2s_instance_ptrs[0]);
         rate_shift = 13;
     } else {
-        audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
-        p_words_consumed = &inst->words_consumed;
-        xfer_words = inst->current_transfer_words;
-        dma_ch = inst->dma_channel;
+        current_total = audio_spdif_ring_consumed_words(spdif_instance_ptrs[0]);
         rate_shift = 12;
     }
 
-    uint32_t remaining = dma_channel_hw_addr(dma_ch)->transfer_count;
-    uint32_t current_total = *p_words_consumed + (xfer_words - remaining);
-
-    fb_ctrl_sof_update(&fb_ctrl, current_total, rate_shift, spdif0_consumer_fill);
+    // Loop B input: slot 0 fill from the ring's coherent snapshot pair
+    // (constant production phase, no block-arrival sawtooth), converted to
+    // Q16.16 buckets. A rare torn read against the writer's two stores
+    // overstates fill by at most one block for a single 4 ms cycle; the
+    // controller's alpha 1/16 IIR reduces that to noise.
+    uint32_t fill_frames;
+    if (output_types[0] == OUTPUT_TYPE_I2S) {
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[0];
+        fill_frames = (inst && inst->ring)
+            ? inst->snap_produced_frames - inst->snap_consumed_frames
+            : (uint32_t)spdif0_consumer_fill * SLOT_FILL_FRAMES_PER_BUCKET;
+    } else {
+        audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
+        fill_frames = (inst && inst->ring)
+            ? inst->snap_produced_frames - inst->snap_consumed_frames
+            : (uint32_t)spdif0_consumer_fill * SLOT_FILL_FRAMES_PER_BUCKET;
+    }
+    if ((int32_t)fill_frames < 0) fill_frames = 0;
+    fb_ctrl_sof_update(&fb_ctrl, frame_count, current_total, rate_shift,
+                       (fill_frames << 16) / SLOT_FILL_FRAMES_PER_BUCKET,
+                       (output_ring_target_frames << 16) / SLOT_FILL_FRAMES_PER_BUCKET);
 
     if (active_input_source != INPUT_SOURCE_USB) {
         // In non-USB modes the host's stream is decorative.  Output DMA can
@@ -1598,22 +1633,16 @@ static audio_i2s_instance_t i2s_instance_4 = {0};
 
 // Indexed arrays for both instance types (populated in usb_sound_card_init)
 audio_i2s_instance_t *i2s_instance_ptrs[NUM_SPDIF_INSTANCES];
-struct audio_buffer_pool *producer_pools[NUM_SPDIF_INSTANCES];
 
-// Per-slot static consumer-pool storage (BSS). One pool per output slot, shared by
-// the slot's S/PDIF and I2S instances and reused across output-type switches — sized
-// for the largest type (S/PDIF, stride PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES); I2S
-// (stride 8) under-fills each block. No heap, so the linker budgets it at build time
-// and the previous output-retype alloc/free (and its fragmentation/OOM risk) is gone.
-#define SLOT_CONSUMER_DATA_BYTES_PER_BUF \
-    (PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT * PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES)
-static audio_buffer_pool_t slot_consumer_pool_store[NUM_SPDIF_INSTANCES];
-static audio_buffer_t      slot_consumer_buffers[NUM_SPDIF_INSTANCES][SPDIF_CONSUMER_BUFFER_COUNT];
-static mem_buffer_t        slot_consumer_mems[NUM_SPDIF_INSTANCES][SPDIF_CONSUMER_BUFFER_COUNT];
-static uint8_t             slot_consumer_data[NUM_SPDIF_INSTANCES][SPDIF_CONSUMER_BUFFER_COUNT * SLOT_CONSUMER_DATA_BYTES_PER_BUF];
-audio_buffer_pool_t *slot_consumer_pools[NUM_SPDIF_INSTANCES];  // shared per-slot pools (used on retype)
-_Static_assert(PICO_AUDIO_I2S_CONSUMER_FRAME_BYTES <= PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES,
-               "shared per-slot consumer pool is sized for S/PDIF; I2S frames must fit");
+// One encoded output ring per slot, shared by its S/PDIF and I2S instances and
+// sized for S/PDIF (I2S uses the first half). Placed at the top of RAM by the
+// linker script (.slot_rings, SLOT_RINGS_BYTES); not zeroed at boot.
+uint8_t __attribute__((section(".slot_rings"), aligned(PICO_AUDIO_SPDIF_RING_BYTES)))
+    slot_ring_store[NUM_SPDIF_INSTANCES][PICO_AUDIO_SPDIF_RING_BYTES];
+_Static_assert(PICO_AUDIO_I2S_RING_BYTES <= PICO_AUDIO_SPDIF_RING_BYTES,
+               "slot ring store is sized for S/PDIF; the I2S ring must fit");
+_Static_assert(PICO_AUDIO_I2S_RING_FRAMES == PICO_AUDIO_SPDIF_RING_FRAMES,
+               "uniform frame capacity keeps fill semantics identical across types");
 
 // I2S clock configuration
 uint8_t i2s_bck_pin = PICO_I2S_BCK_PIN;     // BCK GPIO; LRCLK = BCK + 1
@@ -1644,17 +1673,23 @@ static audio_spdif_instance_t spdif_instance_4 = {0};  // Out 7-8
 struct audio_spdif_config spdif_config_1 = {
     .pin = PICO_AUDIO_SPDIF_PIN,  // GPIO 6
     .dma_channel = 0,
+#if !PICO_RP2350
+    .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + 0,
+#endif
     .pio_sm = 0,
     .pio = PICO_AUDIO_SPDIF_PIO,
-    .dma_irq = PICO_AUDIO_SPDIF_DMA_IRQ,
+    .ring_base = slot_ring_store[0],
 };
 
 struct audio_spdif_config spdif_config_2 = {
     .pin = PICO_SPDIF_PIN_2,  // GPIO 7
     .dma_channel = 1,
+#if !PICO_RP2350
+    .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + 1,
+#endif
     .pio_sm = 1,
     .pio = PICO_AUDIO_SPDIF_PIO,
-    .dma_irq = PICO_AUDIO_SPDIF_DMA_IRQ,
+    .ring_base = slot_ring_store[1],
 };
 
 #if PICO_RP2350
@@ -1663,7 +1698,7 @@ struct audio_spdif_config spdif_config_3 = {
     .dma_channel = 2,
     .pio_sm = 2,
     .pio = PICO_AUDIO_SPDIF_PIO,
-    .dma_irq = PICO_AUDIO_SPDIF_DMA_IRQ,
+    .ring_base = slot_ring_store[2],
 };
 
 struct audio_spdif_config spdif_config_4 = {
@@ -1671,17 +1706,9 @@ struct audio_spdif_config spdif_config_4 = {
     .dma_channel = 3,
     .pio_sm = 3,
     .pio = PICO_AUDIO_SPDIF_PIO,
-    .dma_irq = PICO_AUDIO_SPDIF_DMA_IRQ,
+    .ring_base = slot_ring_store[3],
 };
 #endif
-
-struct audio_buffer_format producer_format = { .format = &audio_format_48k, .sample_stride = 8 };
-
-// Legacy aliases
-#define spdif_instance spdif_instance_1
-#define spdif_sub_instance spdif_instance_2
-#define config spdif_config_1
-#define sub_config spdif_config_2
 
 // Initialize matrix mixer with default stereo pass-through
 static void matrix_init_defaults(void) {
@@ -1714,37 +1741,13 @@ void usb_sound_card_init(void) {
     matrix_init_defaults();
     reset_buffer_watermarks();
 
-    // S/PDIF Setup (this must happen before USB init to claim DMA channels)
-    producer_pool_1 = audio_new_producer_pool(&producer_format, AUDIO_BUFFER_COUNT, 192);
-    producer_pool_2 = audio_new_producer_pool(&producer_format, AUDIO_BUFFER_COUNT, 192);
+    // S/PDIF setup (this must happen before USB init to claim DMA channels).
+    // Rings are static, so there is nothing to allocate per slot.
+    audio_spdif_setup(&spdif_instance_1, output_rate_hz, &spdif_config_1);
+    audio_spdif_setup(&spdif_instance_2, output_rate_hz, &spdif_config_2);
 #if PICO_RP2350
-    producer_pool_3 = audio_new_producer_pool(&producer_format, AUDIO_BUFFER_COUNT, 192);
-    producer_pool_4 = audio_new_producer_pool(&producer_format, AUDIO_BUFFER_COUNT, 192);
-#endif
-
-    // Build one static consumer pool per slot, sized for the largest output type.
-    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        audio_consumer_pool_init_static(&slot_consumer_pool_store[i],
-                                        slot_consumer_buffers[i], slot_consumer_mems[i],
-                                        slot_consumer_data[i], SPDIF_CONSUMER_BUFFER_COUNT,
-                                        PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT,
-                                        PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES);
-        slot_consumer_pools[i] = &slot_consumer_pool_store[i];
-    }
-
-    // Setup S/PDIF instances (connect_extra re-formats the slot's shared pool for S/PDIF)
-    audio_spdif_setup(&spdif_instance_1, &audio_format_48k, &spdif_config_1);
-    audio_spdif_connect_extra(&spdif_instance_1, producer_pool_1, false, slot_consumer_pools[0], NULL);
-
-    audio_spdif_setup(&spdif_instance_2, &audio_format_48k, &spdif_config_2);
-    audio_spdif_connect_extra(&spdif_instance_2, producer_pool_2, false, slot_consumer_pools[1], NULL);
-
-#if PICO_RP2350
-    audio_spdif_setup(&spdif_instance_3, &audio_format_48k, &spdif_config_3);
-    audio_spdif_connect_extra(&spdif_instance_3, producer_pool_3, false, slot_consumer_pools[2], NULL);
-
-    audio_spdif_setup(&spdif_instance_4, &audio_format_48k, &spdif_config_4);
-    audio_spdif_connect_extra(&spdif_instance_4, producer_pool_4, false, slot_consumer_pools[3], NULL);
+    audio_spdif_setup(&spdif_instance_3, output_rate_hz, &spdif_config_3);
+    audio_spdif_setup(&spdif_instance_4, output_rate_hz, &spdif_config_4);
 #endif
 
     // Populate instance pointer arrays for pin/type config commands
@@ -1763,23 +1766,12 @@ void usb_sound_card_init(void) {
     i2s_instance_ptrs[3] = &i2s_instance_4;
 #endif
 
-    // Indexed producer pool array for type-switching convenience
-    producer_pools[0] = producer_pool_1;
-    producer_pools[1] = producer_pool_2;
-#if PICO_RP2350
-    producer_pools[2] = producer_pool_3;
-    producer_pools[3] = producer_pool_4;
-#endif
-
     // MCK generator setup — uses hardware CLK_GPOUTn, not a PIO state machine.
     // Default pin is GPIO 13 on RP2350 (clk_gpout0) and GPIO 21 on RP2040
     // (also clk_gpout0); see config.h for the rationale and the per-platform
     // GPOUT-capable pin set.  setup() only records the pin; the actual GPOUT
     // block is configured on the first audio_i2s_mck_set_enabled(true) call.
     audio_i2s_mck_setup(i2s_mck_pin);
-
-    irq_set_priority(DMA_IRQ_0 + PICO_AUDIO_SPDIF_DMA_IRQ, PICO_HIGHEST_IRQ_PRIORITY);
-    irq_set_priority(DMA_IRQ_0 + PICO_AUDIO_I2S_DMA_IRQ, PICO_HIGHEST_IRQ_PRIORITY);
 
     // Start all outputs synchronized
 #if PICO_RP2350

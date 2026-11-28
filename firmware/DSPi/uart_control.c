@@ -13,6 +13,7 @@
 #include "bulk_params.h"
 #include "notify.h"
 #include "config.h"
+#include "control_surfaces.h"   // CsMacro sizes TX_COPY_MAX
 
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
@@ -34,10 +35,10 @@
 #define RX_RING_SIZE         256u                 // power of two
 #define RX_RING_MASK         (RX_RING_SIZE - 1u)
 #define PAYLOAD_MAX          64u                  // non-bulk SET payload cap
-// Matches the dispatcher's 64-byte resp_buf (nothing larger can escape a
-// non-bulk GET) and the I2C transport's copy buffer, so both transports
-// share one truncation threshold.
-#define TX_COPY_MAX          64u                  // GET response copy buffer
+// Matches the dispatcher's _ext_resp_copy sink and the I2C copy buffer, all
+// sized by the largest non-bulk GET (the 132-byte CsMacro); the three must
+// move together or that GET silently truncates on one transport.
+#define TX_COPY_MAX          ((uint16_t)sizeof(CsMacro))   // GET response copy buffer
 
 #define FRAME_TIMEOUT_US     100000u              // inter-byte mid-frame timeout
 #define DISPATCH_RETRY_US    50000u               // transient-status retry window
@@ -542,10 +543,15 @@ uint8_t uart_ctrl_validate(const UartCtrlConfig *cfg) {
     if (!cfg->enabled) return PIN_CONFIG_SUCCESS;
 
     // Enabled: pins must land on the correct UART mux and the same instance.
+#ifdef DSPI_PLATFORM_PINS
+    if (!dspi_platform_pin_pair_valid(DSPI_PIN_FN_UART_CTRL, cfg->tx_pin, cfg->rx_pin))
+        return PIN_CONFIG_INVALID_PIN;
+#else
     if ((cfg->tx_pin & 3u) != 0u) return PIN_CONFIG_INVALID_PIN;   // TX at pin%4==0
     if ((cfg->rx_pin & 3u) != 1u) return PIN_CONFIG_INVALID_PIN;   // RX at pin%4==1
     if (uart_instance_index(cfg->tx_pin) != uart_instance_index(cfg->rx_pin))
         return PIN_CONFIG_INVALID_PIN;
+#endif
     uint8_t st = ctrl_iface_check_pin(cfg->tx_pin);
     if (st == PIN_CONFIG_SUCCESS) st = ctrl_iface_check_pin(cfg->rx_pin);
     return st;

@@ -71,7 +71,7 @@ typedef struct {
 
 // Shadow mirror of live state in wire format.  param_write compares new
 // writes against this to decide whether a notification is needed.
-// 2912 B on RP2350 / RP2040 alike.  Placed in RAM so reads don't stall on XIP.
+// Same size on both platforms (the wire format is platform-independent).
 static __attribute__((aligned(4))) WireBulkParams param_shadow;
 
 // Event ring.  head = next-free slot; each consumer owns a tail
@@ -214,21 +214,9 @@ void notify_consumer_set_active(NotifyConsumer c, bool active) {
 }
 
 void notify_rebaseline(void) {
-    // Collect into a scratch buffer first so we don't clobber shadow state
-    // if collect() reads from any volatile globals racily.  Our collect is
-    // synchronous with live state, so this is defensive rather than strictly
-    // necessary.
-    //
-    // Scratch is `static` (BSS), NOT a stack local: sizeof(WireBulkParams)
-    // is ~3.6 KB after the V11 crossover section, well above what's safe to
-    // park on Core 0's stack.  All callers of notify_rebaseline() run on the
-    // Core 0 main loop (preset load/delete/save + bulk apply); no ISR path
-    // re-enters the function, so a function-static is race-free.
-    static __attribute__((aligned(4))) WireBulkParams tmp;
-    bulk_params_collect(&tmp);
-    uint32_t flags = save_and_disable_interrupts();
-    memcpy(&param_shadow, &tmp, sizeof(param_shadow));
-    restore_interrupts(flags);
+    // Collects in place with no scratch copy or IRQ lock.  Safe only while
+    // every param_write runs on the Core 0 main loop (see header comment).
+    bulk_params_collect(&param_shadow);
 }
 
 void notify_set_source(ParamSource src) {
@@ -423,6 +411,61 @@ void notify_push_cs_ir_learn(uint8_t state, uint8_t protocol, uint32_t code) {
     e.value[3] = (uint8_t)((code >> 8) & 0xFF);
     e.value[4] = (uint8_t)((code >> 16) & 0xFF);
     e.value[5] = (uint8_t)((code >> 24) & 0xFF);
+    ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
+// Source is the caller's, not INTERNAL: an aux can be driven by a bound
+// control as well as by a host or transport, and the host filters on it.
+void notify_push_cs_aux(uint8_t slot, uint8_t state, uint16_t level_q8, ParamSource src) {
+    uint32_t flags = save_and_disable_interrupts();
+    NotifyRingEntry e = {
+        .event_id = NOTIFY_EVT_CS_AUX,
+        .source   = (uint8_t)src,
+    };
+    e.value[0] = slot;
+    e.value[1] = state;
+    e.value[2] = (uint8_t)(level_q8 & 0xFF);
+    e.value[3] = (uint8_t)(level_q8 >> 8);
+    ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
+// src is the SET's dispatch source captured at stage time, since the apply
+// runs later on the main loop where the current source is UNKNOWN.
+void notify_push_rta_config(const void *cfg, ParamSource src) {
+    uint32_t flags = save_and_disable_interrupts();
+    NotifyRingEntry e = {
+        .event_id = NOTIFY_EVT_RTA_CONFIG,
+        .source   = (uint8_t)src,
+    };
+    memcpy(e.value, cfg, NOTIFY_RTA_CONFIG_LEN);
+    ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
+_Static_assert(1 + NOTIFY_INPUT_SOURCE_NAME_LEN <= NOTIFY_MAX_PAYLOAD,
+               "source id + name must fit a ring entry");
+void notify_push_input_source_name(uint8_t source_id, const char *name, ParamSource src) {
+    uint32_t flags = save_and_disable_interrupts();
+    NotifyRingEntry e = {
+        .event_id = NOTIFY_EVT_INPUT_SOURCE_NAME,
+        .source   = (uint8_t)src,
+    };
+    e.value[0] = source_id;
+    memcpy(&e.value[1], name, NOTIFY_INPUT_SOURCE_NAME_LEN);
+    ring_push_locked(&e);
+    restore_interrupts(flags);
+}
+
+void notify_push_device_name(const char *name, ParamSource src) {
+    uint32_t flags = save_and_disable_interrupts();
+    NotifyRingEntry e = {
+        .event_id = NOTIFY_EVT_DEVICE_NAME,
+        .source   = (uint8_t)src,
+    };
+    e.value[0] = 0;
+    memcpy(&e.value[1], name, NOTIFY_INPUT_SOURCE_NAME_LEN);
     ring_push_locked(&e);
     restore_interrupts(flags);
 }
@@ -645,6 +688,50 @@ uint16_t notify_peek_next_for(NotifyConsumer c, uint8_t *out_buf, uint16_t max_l
             out_buf[10] = e.value[4];
             out_buf[11] = e.value[5];
             return 12;
+        }
+
+        case NOTIFY_EVT_CS_AUX: {
+            // 9 bytes: slot, state, level (8.8 LE), source.
+            if (max_len < 9) return 0;
+            out_buf[0] = NOTIFY_V2_VERSION;
+            out_buf[1] = NOTIFY_EVT_CS_AUX;
+            out_buf[2] = 0;
+            out_buf[3] = seq;
+            out_buf[4] = e.value[0];
+            out_buf[5] = e.value[1];
+            out_buf[6] = e.value[2];
+            out_buf[7] = e.value[3];
+            out_buf[8] = e.source;
+            return 9;
+        }
+
+        case NOTIFY_EVT_RTA_CONFIG: {
+            // 17 bytes: applied RtaConfig (12), source.
+            if (max_len < 17) return 0;
+            out_buf[0] = NOTIFY_V2_VERSION;
+            out_buf[1] = NOTIFY_EVT_RTA_CONFIG;
+            out_buf[2] = 0;
+            out_buf[3] = seq;
+            memcpy(&out_buf[4], e.value, NOTIFY_RTA_CONFIG_LEN);
+            out_buf[16] = e.source;
+            return 17;
+        }
+
+        case NOTIFY_EVT_INPUT_SOURCE_NAME:
+        case NOTIFY_EVT_DEVICE_NAME: {
+            // 40 bytes: source id (0 for the board), source tag, pad, pad,
+            // stored name (32).
+            if (max_len < 8 + NOTIFY_INPUT_SOURCE_NAME_LEN) return 0;
+            out_buf[0] = NOTIFY_V2_VERSION;
+            out_buf[1] = e.event_id;
+            out_buf[2] = 0;
+            out_buf[3] = seq;
+            out_buf[4] = e.value[0];
+            out_buf[5] = e.source;
+            out_buf[6] = 0;
+            out_buf[7] = 0;
+            memcpy(&out_buf[8], &e.value[1], NOTIFY_INPUT_SOURCE_NAME_LEN);
+            return 8 + NOTIFY_INPUT_SOURCE_NAME_LEN;
         }
 
         default:

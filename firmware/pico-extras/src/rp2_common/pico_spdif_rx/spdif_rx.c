@@ -14,9 +14,12 @@
 #include "hardware/sync.h"
 #include "pico/stdlib.h"
 #include "spdif_rx_capture.pio.h"
+#include "spdif_rx_44100.pio.h"
 #include "spdif_rx_48000.pio.h"
+#include "spdif_rx_88200.pio.h"
 #include "spdif_rx_96000.pio.h"
 #include "spdif_rx_192000.pio.h"
+#include "input_capture_arena.h"  // DSPi patch: FIFO storage is shared
 
 // sample words to detect is equivalent to 64*4+8 symbols (2 frames + sync) at 44.1 KHz @ 125 MHz clock
 // because at least one Sync M Code has to be included in sampled words (-> need 2 frames considering when head block hits)
@@ -35,7 +38,9 @@ static alarm_id_t alarm_id;
 
 typedef enum _spdif_rx_pio_program_id_t  {
     SPDIF_RX_PIO_CAPTURE = 0,
+    SPDIF_RX_PIO_DECODE_44100,
     SPDIF_RX_PIO_DECODE_48000,
+    SPDIF_RX_PIO_DECODE_88200,
     SPDIF_RX_PIO_DECODE_96000,
     SPDIF_RX_PIO_DECODE_192000,
 } spdif_rx_pio_program_id_t;
@@ -50,10 +55,15 @@ typedef struct _spdif_rx_pio_program_t {
 
 static spdif_rx_pio_program_t program_sets[] = {
     {SPDIF_RX_PIO_CAPTURE,           &spdif_rx_capture_program,    0, spdif_rx_capture_offset_entry_point,    spdif_rx_capture_program_get_default_config},
+    {SPDIF_RX_PIO_DECODE_44100,      &spdif_rx_44100_program,      0, spdif_rx_44100_offset_entry_point,      spdif_rx_44100_program_get_default_config},
     {SPDIF_RX_PIO_DECODE_48000,      &spdif_rx_48000_program,      0, spdif_rx_48000_offset_entry_point,      spdif_rx_48000_program_get_default_config},
+    {SPDIF_RX_PIO_DECODE_88200,      &spdif_rx_88200_program,      0, spdif_rx_88200_offset_entry_point,      spdif_rx_88200_program_get_default_config},
     {SPDIF_RX_PIO_DECODE_96000,      &spdif_rx_96000_program,      0, spdif_rx_96000_offset_entry_point,      spdif_rx_96000_program_get_default_config},
     {SPDIF_RX_PIO_DECODE_192000,     &spdif_rx_192000_program,     0, spdif_rx_192000_offset_entry_point,     spdif_rx_192000_program_get_default_config}
 };
+// The table is indexed by spdif_rx_pio_program_id_t; rows must stay in enum order.
+_Static_assert(sizeof(program_sets) / sizeof(program_sets[0]) == SPDIF_RX_PIO_DECODE_192000 + 1,
+               "program_sets must have one row per spdif_rx_pio_program_id_t");
 
 typedef enum _spdif_rx_samp_freq_id_t {
     SAMP_FREQ_ID_44100 = 0,
@@ -127,7 +137,13 @@ static spdif_rx_state_t state;
 static void (*on_stable_func)(spdif_rx_samp_freq_t samp_freq) = NULL;
 static void (*on_lost_stable_func)() = NULL;
 
-static uint32_t fifo_buff[SPDIF_RX_FIFO_SIZE];
+// DSPi patch: the FIFO lives in the shared input-capture arena, overlaid with
+// the I2S/ADAT capture rings (only one input receiver runs at a time).  The
+// DMA here is chained ping-pong, not an address-wrap ring, so 4-byte alignment
+// is all it needs.
+#define fifo_buff (input_capture_arena.spdif_fifo)
+_Static_assert(sizeof(input_capture_arena.spdif_fifo) == SPDIF_RX_FIFO_SIZE * 4,
+               "arena SPDIF member must match SPDIF_RX_FIFO_SIZE");
 static uint32_t buff_wr_pre_ptr = 0;
 static uint32_t buff_wr_done_ptr = 0;
 static uint32_t buff_rd_ptr = 0;
@@ -137,9 +153,19 @@ static dma_channel_config dma_config1;
 
 static bool setup_done = false;
 static bool stable_done = false;
+// DSPi patch: set before teardown cancels the alarm, so a callback that
+// already latched cannot re-claim DMA/PIO or schedule a successor behind
+// spdif_rx_end()'s back.  Cleared by spdif_rx_start().
+static volatile bool shutting_down = false;
 static bool irq_handler_registered = false;  // DSPi patch: track our own handler registration
 static spdif_rx_pio_program_t* current_pg;
-static int block_count;
+static uint32_t block_count;  // DSPi patch: unsigned; int went negative after 2^31 blocks
+// DSPi patch: seqlock-published {decoded block count, IRQ entry timestamp}
+// pair for the input servo's long-window rate measurement (odd seq = write
+// in progress). See spdif_rx_get_block_ref().
+static volatile uint32_t block_ref_seq = 0;
+static volatile uint32_t block_ref_count = 0;
+static volatile uint64_t block_ref_time_us = 0;
 static uint64_t prev_time_us = 0;
 static uint32_t waiting_start_time_ms = 0;
 static uint32_t block_interval[NUM_AVE];
@@ -328,12 +354,19 @@ static uint32_t __time_critical_func(_dma_done_and_restart)(uint8_t dma_channel,
 static spdif_rx_pio_program_id_t _spdif_rx_get_decode_pio_promgam_id(spdif_rx_samp_freq_t samp_freq)
 {
     spdif_rx_pio_program_id_t pio_program_id;
+    // DSPi patch: 44.1 and 88.2 kHz get their own cycles-per-symbol; the
+    // capture stage already tells the families apart. 176.4 kHz still shares
+    // the 192 kHz program (neither rate is supported downstream).
     switch (samp_freq) {
-        case SAMP_FREQ_44100: // fallthrough
+        case SAMP_FREQ_44100:
+            pio_program_id = SPDIF_RX_PIO_DECODE_44100;
+            break;
         case SAMP_FREQ_48000:
             pio_program_id = SPDIF_RX_PIO_DECODE_48000;
             break;
-        case SAMP_FREQ_88200: // fallthrough
+        case SAMP_FREQ_88200:
+            pio_program_id = SPDIF_RX_PIO_DECODE_88200;
+            break;
         case SAMP_FREQ_96000:
             pio_program_id = SPDIF_RX_PIO_DECODE_96000;
             break;
@@ -386,9 +419,8 @@ static void _spdif_rx_capture_start()
     );
 
     // DMA IRQ
-    // DSPi patch: use our own flag instead of irq_has_shared_handler() which
-    // returns true if ANY handler is on this IRQ (e.g. SPDIF TX), preventing
-    // our RX handler from ever being registered.
+    // DSPi patch: use our own flag instead of irq_has_shared_handler(), which
+    // is true if ANY handler is on this IRQ and would then skip registering ours.
     if (!irq_handler_registered) {
         irq_add_shared_handler(DMA_IRQ_x, spdif_rx_dma_irq_handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
         irq_handler_registered = true;
@@ -423,9 +455,7 @@ static void _spdif_rx_common_end()
 
     dma_irqn_set_channel_enabled(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel0, false);
     dma_irqn_set_channel_enabled(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel1, false);
-    // DSPi patch: removed irq_set_enabled(DMA_IRQ_x, false) — it disables the
-    // ENTIRE DMA IRQ line, killing SPDIF TX output DMA handlers that share the
-    // same IRQ. The per-channel disable above is sufficient.
+    irq_set_enabled(DMA_IRQ_x, false);
     dma_channel_abort(gcfg.dma_channel0);
     dma_channel_wait_for_finish_blocking(gcfg.dma_channel0);
     dma_irqn_acknowledge_channel(PICO_SPDIF_RX_DMA_IRQ, gcfg.dma_channel0);
@@ -458,6 +488,7 @@ static int64_t _spdif_rx_capture_timeout(alarm_id_t id, void* user_data)
     (void) id;
     (void) user_data;
 
+    if (shutting_down) return 0;  // DSPi patch: teardown in progress
     _clear_timer();
     _spdif_rx_common_end();  // internally interrupt-safe (save_and_disable_interrupts)
     _set_timer_after_by_ms(_spdif_rx_capture_retry, capture_retry_interval_ms);
@@ -469,6 +500,7 @@ static int64_t _spdif_rx_capture_retry(alarm_id_t id, void* user_data)
     (void) id;
     (void) user_data;
 
+    if (shutting_down) return 0;  // DSPi patch: teardown in progress
     _clear_timer();
     _spdif_rx_capture_start();
     _set_timer_after_by_us(_spdif_rx_capture_timeout, capture_timeout_us);
@@ -599,6 +631,7 @@ static int64_t _spdif_rx_decode_timeout(alarm_id_t id, void* user_data)
     (void) id;
     (void) user_data;
 
+    if (shutting_down) return 0;  // DSPi patch: teardown in progress
     state = SPDIF_RX_STATE_NO_SIGNAL;
     if ((gcfg.flags & SPDIF_RX_FLAG_CALLBACKS) && on_lost_stable_func != NULL) {
         (*on_lost_stable_func)();
@@ -666,9 +699,8 @@ static void _spdif_rx_decode_start(spdif_rx_samp_freq_t samp_freq, bool inverted
     buff_wr_pre_ptr = _ptr_inc(buff_wr_pre_ptr, SPDIF_BLOCK_SIZE);
 
     // DMA IRQ
-    // DSPi patch: use our own flag instead of irq_has_shared_handler() which
-    // returns true if ANY handler is on this IRQ (e.g. SPDIF TX), preventing
-    // our RX handler from ever being registered.
+    // DSPi patch: use our own flag instead of irq_has_shared_handler(), which
+    // is true if ANY handler is on this IRQ and would then skip registering ours.
     if (!irq_handler_registered) {
         irq_add_shared_handler(DMA_IRQ_x, spdif_rx_dma_irq_handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
         irq_handler_registered = true;
@@ -714,9 +746,12 @@ void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
     // Return immediately — do NOT clear timers or process state transitions,
     // as that would tear down an in-progress capture or corrupt decode timing.
     if (!proc_dma0 && !proc_dma1) return;
+    // DSPi patch: teardown in progress; our channels are acknowledged above,
+    // so returning here cannot storm the shared IRQ line.
+    if (shutting_down) return;
 
+    uint64_t now_us = _micros();  // DSPi patch: before the alarm cancel, whose cost varies
     _clear_timer(); // timeout must not happen while processing our DMA event
-    uint64_t now_us = _micros();
     uint32_t now_ms = _millis();
     // state transition in capture operation case
     if (state == SPDIF_RX_STATE_NO_SIGNAL) {
@@ -762,6 +797,14 @@ void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
         samp_freq = sf;
     }
     block_count++;
+    // DSPi patch: publish {block count, IRQ entry time} for the servo's
+    // long-window rate estimate (samp_freq_actual above is too jittery).
+    block_ref_seq++;
+    __dmb();
+    block_ref_count = block_count;
+    block_ref_time_us = now_us;
+    __dmb();
+    block_ref_seq++;
     if (proc_dma0) {
         uint32_t done_ptr = _dma_done_and_restart(gcfg.dma_channel0, &dma_config0);
         _check_block(_to_buff_ptr(done_ptr));
@@ -790,6 +833,7 @@ void __isr __time_critical_func(spdif_rx_dma_irq_handler)()
 
 void spdif_rx_start(const spdif_rx_config_t* config)
 {
+    shutting_down = false;  // DSPi patch: re-arm the alarm callbacks
     state = SPDIF_RX_STATE_NO_SIGNAL;
     memmove(&gcfg, config, sizeof(spdif_rx_config_t)); // copy to gcfg
     _spdif_rx_capture_retry(-1, NULL); // at first, call capture retry timeout target directly
@@ -805,7 +849,15 @@ void spdif_rx_end()
     // callback either double-claims (panic) or double-cleans (panic) the
     // hardware resources.  Manifests as a crash on the first SPDIF→USB→SPDIF
     // cycle.
+    //
+    // The flag must be set BEFORE the cancel: an alarm that already latched
+    // fires inside this window, and only the flag can stop it re-arming
+    // capture (which would leave an uncancellable successor chained behind
+    // the teardown).
+    uint32_t save = save_and_disable_interrupts();
+    shutting_down = true;
     _clear_timer();
+    restore_interrupts(save);
 
     _spdif_rx_common_end();
     // DSPi patch: remove our shared handler and reset flag so it gets
@@ -835,6 +887,21 @@ spdif_rx_state_t spdif_rx_get_state()
 float spdif_rx_get_samp_freq_actual()
 {
     return samp_freq_actual;
+}
+
+// DSPi patch: seqlock read of the {block count, IRQ time} pair; safe
+// against the IRQ writer from thread context on either core.
+void spdif_rx_get_block_ref(uint32_t* block_cnt, uint64_t* time_us)
+{
+    uint32_t s1, s2;
+    do {
+        s1 = block_ref_seq;
+        __dmb();
+        *block_cnt = block_ref_count;
+        *time_us = block_ref_time_us;
+        __dmb();
+        s2 = block_ref_seq;
+    } while ((s1 & 1u) || s1 != s2);
 }
 
 spdif_rx_samp_freq_t spdif_rx_get_samp_freq()
@@ -869,8 +936,80 @@ uint32_t spdif_rx_get_fifo_count()
     } else {
         fifo_count = buff_wr_done_ptr + SPDIF_RX_FIFO_SIZE * 2 - buff_rd_ptr;
     }
+    // DSPi patch: the live-tail reader can put rd ahead of done_ptr. Report
+    // 0, not a wrapped count, or the IRQ overflow check disposes a block.
+    if (fifo_count > SPDIF_RX_FIFO_SIZE) fifo_count = 0;
     restore_interrupts(save);
     return fifo_count;
+}
+
+// DSPi patch: words the in-flight DMA has written into the block at
+// done_snapshot (0 in the completion-to-IRQ window, a safe undercount).
+// Call with interrupts disabled so done_snapshot stays the live block base.
+static uint32_t _fifo_inflight_words(uint32_t done_snapshot)
+{
+    uint32_t base_idx = done_snapshot % SPDIF_RX_FIFO_SIZE;
+    const uint8_t chs[2] = { gcfg.dma_channel0, gcfg.dma_channel1 };
+    for (int i = 0; i < 2; i++) {
+        uint32_t addr = dma_channel_hw_addr(chs[i])->write_addr;
+        uint32_t off = (addr - (uint32_t)fifo_buff) / sizeof(uint32_t);
+        uint32_t delta = (off + SPDIF_RX_FIFO_SIZE - base_idx) % SPDIF_RX_FIFO_SIZE;
+        // Withhold the newest word: WRITE_ADDR advances at issue, before the
+        // data is visible, and handing it out plays one-lap-stale content as
+        // a right-channel-only crackle.
+        if (delta < SPDIF_BLOCK_SIZE) return (delta > 0) ? (delta - 1u) : 0u;
+    }
+    return 0;
+}
+
+// DSPi patch: available = (done_ptr + in-flight words) - rd in pointer
+// space. Never published-count + in-flight: with rd inside the in-flight
+// block that double-counts and the reader overruns into stale ring data.
+// Interrupts must be disabled by the caller.
+static uint32_t _fifo_live_count_locked(void)
+{
+    // Outside STABLE the in-flight block is unverified or raw capture data.
+    if (state != SPDIF_RX_STATE_STABLE) return 0;
+    uint32_t live_wr = _ptr_inc(buff_wr_done_ptr,
+                                _fifo_inflight_words(buff_wr_done_ptr));
+    uint32_t avail = (live_wr + SPDIF_RX_FIFO_SIZE * 2 - buff_rd_ptr) %
+                     (SPDIF_RX_FIFO_SIZE * 2);
+    // rd briefly ahead of live_wr in the completion-to-IRQ window: empty.
+    if (avail > SPDIF_RX_FIFO_SIZE) avail = 0;
+    return avail;
+}
+
+// DSPi patch: fifo count including the in-flight block's landed words.
+uint32_t spdif_rx_get_fifo_count_live()
+{
+    uint32_t save = save_and_disable_interrupts();
+    uint32_t count = _fifo_live_count_locked();
+    restore_interrupts(save);
+    return count;
+}
+
+// DSPi patch: spdif_rx_read_fifo that may consume into the in-flight block.
+// Returned words are written, but their sync/parity are not yet verified.
+uint32_t spdif_rx_read_fifo_live(uint32_t** buff, uint32_t req_count)
+{
+    uint32_t save = save_and_disable_interrupts();
+    uint32_t get_count = req_count;
+    // Whole stereo pairs only: an odd count would permanently swap L/R for
+    // a pair-consuming caller.
+    uint32_t fifo_count = _fifo_live_count_locked() & ~1u;
+    if (get_count > fifo_count) {
+        get_count = fifo_count;
+    }
+    if ((buff_rd_ptr % SPDIF_RX_FIFO_SIZE) + get_count <= SPDIF_RX_FIFO_SIZE) { // cannot take due to the end of fifo_buff
+        *buff = _to_buff_ptr(buff_rd_ptr);
+        buff_rd_ptr = _ptr_inc(buff_rd_ptr, get_count);
+    } else {
+        get_count = SPDIF_RX_FIFO_SIZE - (buff_rd_ptr % SPDIF_RX_FIFO_SIZE);
+        *buff = _to_buff_ptr(buff_rd_ptr);
+        buff_rd_ptr = _ptr_inc(buff_rd_ptr, get_count);
+    }
+    restore_interrupts(save);
+    return get_count;
 }
 
 uint32_t spdif_rx_read_fifo(uint32_t** buff, uint32_t req_count)

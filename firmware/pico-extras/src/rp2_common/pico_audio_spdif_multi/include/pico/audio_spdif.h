@@ -7,7 +7,7 @@
 #ifndef _PICO_AUDIO_SPDIF_H
 #define _PICO_AUDIO_SPDIF_H
 
-#include "pico/audio.h"
+#include "pico.h"
 
 /** \file audio_spdif.h
  *  \defgroup pico_audio_spdif pico_audio_spdif
@@ -22,13 +22,6 @@
 extern "C" {
 #endif
 
-#ifndef PICO_AUDIO_SPDIF_DMA_IRQ
-#ifdef PICO_AUDIO_DMA_IRQ
-#define PICO_AUDIO_SPDIF_DMA_IRQ PICO_AUDIO_DMA_IRQ
-#else
-#define PICO_AUDIO_SPDIF_DMA_IRQ 0
-#endif
-#endif
 
 #ifndef PICO_AUDIO_SPDIF_PIO
 #ifdef PICO_AUDIO_PIO
@@ -38,54 +31,14 @@ extern "C" {
 #endif
 #endif
 
-#ifndef PICO_AUDIO_SPDIF_MAX_CHANNELS
-#ifdef PICO_AUDIO_MAX_CHANNELS
-#define PICO_AUDIO_SPDIF_MAX_CHANNELS PICO_AUDIO_MAX_CHANNELS
-#else
-#define PICO_AUDIO_SPDIF_MAX_CHANNELS 2u
-#endif
-#endif
 
-#ifndef PICO_AUDIO_SPDIF_BUFFERS_PER_CHANNEL
-#ifdef PICO_AUDIO_BUFFERS_PER_CHANNEL
-#define PICO_AUDIO_SPDIF_BUFFERS_PER_CHANNEL PICO_AUDIO_BUFFERS_PER_CHANNEL
-#else
-#define PICO_AUDIO_SPDIF_BUFFERS_PER_CHANNEL 3u
-#endif
-#endif
-
-// fixed by S/PDIF
+// IEC 60958 block length in frames (channel-status / preamble period).
 #define PICO_AUDIO_SPDIF_BLOCK_SAMPLE_COUNT 192u
 
-// DMA transfer granularity — must divide PICO_AUDIO_SPDIF_BLOCK_SAMPLE_COUNT evenly
-#ifndef PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT
-#define PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT 48u
-#endif
-
-// Bytes per stereo frame in the S/PDIF consumer buffer (2 x sizeof(spdif_subframe_t)).
-// This is the largest output-type consumer stride, so it sizes the shared per-slot
-// consumer pool's data blocks (I2S, stride 8, under-fills them). Asserted against the
-// real type in audio_spdif.c.
-#define PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES 16u
-
-// Allow use of pico_audio driver without actually doing anything much
-#ifndef PICO_AUDIO_SPDIF_NOOP
-#ifdef PICO_AUDIO_NOOP
-#define PICO_AUDIO_SPDIF_NOOP PICO_AUDIO_NOOP
-#else
-#define PICO_AUDIO_SPDIF_NOOP 0
-#endif
-#endif
-
-#ifndef PICO_AUDIO_SPDIF_MONO_INPUT
-#define PICO_AUDIO_SPDIF_MONO_INPUT 0
-#endif
 
 #ifndef PICO_AUDIO_SPDIF_PIN
 #define PICO_AUDIO_SPDIF_PIN 0
 #endif
-
-#define AUDIO_BUFFER_FORMAT_PIO_SPDIF 1300
 
 #define PICO_AUDIO_SPDIF_MAX_INSTANCES 4
 
@@ -94,35 +47,55 @@ extern "C" {
 /** \brief Per-instance state for an S/PDIF output
  * \ingroup audio_spdif
  */
+// Ring geometry: one encoded ring per slot.
+// Power of 2 (hardware read-address wrap on RP2350); 512 frames = 10.7 ms
+// at 48 kHz. The writer keeps ERASE_AHEAD frames of valid silence stamped
+// ahead of real audio so a stalled producer plays silence, never a loop of
+// stale ring content. Both values bound the selectable output latency.
+#define PICO_AUDIO_SPDIF_RING_FRAMES     512u
+#define PICO_AUDIO_SPDIF_RING_BYTES      (PICO_AUDIO_SPDIF_RING_FRAMES * 2u * 8u)
+#define PICO_AUDIO_SPDIF_ERASE_AHEAD     64u    // the idle pump extends it to a full ring
+
 typedef struct audio_spdif_instance {
     // Hardware config (set in setup, immutable after)
     PIO pio;
     uint8_t pio_sm;
     uint8_t dma_channel;
-    uint8_t dma_irq;            // 0 or 1
+    uint8_t dma_reload_channel; // RP2040 only: free-running reload pair partner
     uint8_t pin;
+    uint8_t instance_index;     // Stable slot identity (== dma_channel)
 
     // Runtime state
-    audio_buffer_t *playing_buffer;
     uint32_t freq;
     bool enabled;
+    // Ring word format of the block's loaded program: PIO biphase encoder
+    // (control + data words) or software NRZI transition words. Fixed at setup.
+    bool pio_bmc;
 
-    // DMA word tracking for USB feedback endpoint
-    volatile uint32_t words_consumed;       // Total DMA words consumed (incremented in DMA IRQ)
-    uint32_t current_transfer_words;        // DMA word count of current transfer
-    uint8_t subframe_position;              // 0-191: position in IEC 60958-1 192-frame audio block
-    uint8_t instance_index;                 // Stable registration index (0..PICO_AUDIO_SPDIF_MAX_INSTANCES-1)
+    // Ring state. Frame counters are monotonic since the last ring reset;
+    // uint32 wrap is harmless (all consumers use differences).
+    uint32_t *ring;                     // slot ring base (caller-owned words)
+    volatile uint32_t wr_frames;        // frames of real audio written
+    uint32_t erased_frames;             // silence stamped through this total
+    volatile uint32_t underrun_frames;  // silence frames exposed to the wire
+    volatile uint32_t drop_frames;      // producer frames dropped on ring-full
 
-    // Per-instance audio pipeline
-    audio_format_t consumer_format;
-    audio_buffer_format_t consumer_buffer_format;
-    audio_buffer_t silence_buffer;
-    mem_buffer_t silence_mem;                   // static backing for silence_buffer (no heap)
-    uint8_t silence_data[PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT * PICO_AUDIO_SPDIF_CONSUMER_FRAME_BYTES];
-    audio_buffer_pool_t *consumer_pool;         // shared per-slot static pool (assigned by caller)
+    // Consumed-side unwrap state; mutated only inside
+    // audio_spdif_ring_consumed_words() under a brief IRQ-off section.
+    uint32_t last_read_addr;
+    uint32_t last_read_time_us;          // selects whole laps across long polls
+    volatile uint32_t consumed_words;   // words; USB feedback only
+    volatile uint32_t consumed_frames;  // frames; ALL fill/deficit math
+    uint8_t consumed_word_rem;          // mid-frame carry between reads
 
-    // Embedded connection
-    struct producer_pool_blocking_give_connection connection;
+    // Cumulative-count snapshot latched at the end of each block write:
+    // a coherent (constant-production-phase) observation pair for the
+    // clock servo, free of the block-arrival sawtooth.
+    volatile uint32_t snap_produced_frames;
+    volatile uint32_t snap_consumed_frames;
+    // Fill immediately before the most recent successful block write.
+    // UINT32_MAX means no successful write has occurred since ring reset.
+    volatile uint32_t recovery_prewrite_fill_frames;
 } audio_spdif_instance_t;
 
 /** \brief Configuration for an S/PDIF output instance
@@ -131,36 +104,26 @@ typedef struct audio_spdif_instance {
 typedef struct audio_spdif_config {
     uint8_t pin;
     uint8_t dma_channel;
+    uint8_t dma_reload_channel; // RP2040 only: reload partner (ignored on RP2350)
     uint8_t pio_sm;
     uint8_t pio;        // PIO block index (0, 1, or 2 on RP2350)
-    uint8_t dma_irq;    // DMA IRQ index (0 or 1)
+    void   *ring_base;  // caller-owned per-slot ring storage,
+                        // PICO_AUDIO_SPDIF_RING_BYTES, aligned to its size;
+                        // shared with the slot's I2S instance across retypes
 } audio_spdif_config_t;
 
 /** \brief Set up an S/PDIF audio output instance
  * \ingroup audio_spdif
  *
+ * Resets the slot ring and programs the nominal divider for \p sample_freq.
+ * Audio reaches the instance only through audio_spdif_ring_write_s32().
+ *
  * \param inst The instance to initialize (caller-allocated, zero-initialized)
- * \param intended_audio_format The desired audio format
+ * \param sample_freq Output sample rate in Hz
  * \param config The hardware configuration to apply
  */
-const audio_format_t *audio_spdif_setup(audio_spdif_instance_t *inst,
-                                        const audio_format_t *intended_audio_format,
-                                        const audio_spdif_config_t *config);
-
-/** \brief Connect a producer pool to an S/PDIF instance with extra options
- * \ingroup audio_spdif
- *
- * \param inst The S/PDIF instance
- * \param producer The producer buffer pool
- * \param buffer_on_give If true, buffer on give side
- * \param consumer_pool Caller-owned consumer pool (re-formatted for S/PDIF here);
- *                      enables one static pool to be reused across output types
- * \param connection Optional custom connection (NULL for default)
- */
-bool audio_spdif_connect_extra(audio_spdif_instance_t *inst,
-                               audio_buffer_pool_t *producer,
-                               bool buffer_on_give, audio_buffer_pool_t *consumer_pool,
-                               audio_connection_t *connection);
+void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq,
+                       const audio_spdif_config_t *config);
 
 /** \brief Enable or disable an S/PDIF output instance
  * \ingroup audio_spdif
@@ -182,17 +145,89 @@ void audio_spdif_set_enabled(audio_spdif_instance_t *inst, bool enabled);
  */
 void audio_spdif_change_pin(audio_spdif_instance_t *inst, uint new_pin);
 
+/** \brief Move an S/PDIF output instance onto a new GPIO without releasing the old one
+ * \ingroup audio_spdif
+ *
+ * Same as audio_spdif_change_pin() except the old pin is left untouched, for
+ * callers that release outgoing pins themselves before claiming incoming ones
+ * (so a pin swap between outputs cannot release a pin another output just took).
+ *
+ * \param inst The S/PDIF instance (must be disabled)
+ * \param new_pin The new GPIO pin number
+ */
+void audio_spdif_attach_pin(audio_spdif_instance_t *inst, uint new_pin);
+
 /** \brief Fully tear down an S/PDIF output instance for output-type switching
  * \ingroup audio_spdif
  *
  * Counterpart to audio_spdif_setup() and mirror of audio_i2s_teardown().
  * Releases the DMA channel, PIO SM, pin, and registry slot so this slot's DMA
- * channel can be re-claimed by its I2S instance.  The caller-owned consumer
- * pool is detached but not freed (re-formatted on the next connect).
+ * channel can be re-claimed by its I2S instance.  The caller-owned ring
+ * storage is kept for the next setup.
  *
  * \param inst The S/PDIF instance to tear down
  */
 void audio_spdif_teardown(audio_spdif_instance_t *inst);
+
+// ---------------------------------------------------------------------------
+// Ring output API
+// ---------------------------------------------------------------------------
+
+/** \brief Encode a block of interleaved S32 L/R frames into the slot ring.
+ *
+ * Stamps IEC preamble/channel-status per frame from the absolute frame
+ * index (phase = total frames mod 192), then extends the erase-ahead
+ * silence region. Frames beyond the writable window are dropped and
+ * counted in drop_frames. Latches the cumulative produced/consumed
+ * snapshot pair on return.
+ */
+void audio_spdif_ring_write_s32(audio_spdif_instance_t *inst,
+                                const int32_t *interleaved_lr, uint32_t frames);
+
+/** \brief Monotonic DMA words consumed since the last ring reset.
+ *
+ * Unwraps the DMA read pointer. Elapsed time selects any whole ring laps
+ * between calls; the hardware pointer supplies the exact in-ring remainder.
+ */
+uint32_t audio_spdif_ring_consumed_words(audio_spdif_instance_t *inst);
+
+// Frames consumed since ring reset. Wrap-coherent with wr_frames at 2^32;
+// the words counter is NOT (divided down it wraps early), so all fill and
+// deficit arithmetic must use this one.
+uint32_t audio_spdif_ring_consumed_frames(audio_spdif_instance_t *inst);
+
+/** \brief Frames of real audio written since the last ring reset. */
+static inline uint32_t audio_spdif_ring_produced_frames(audio_spdif_instance_t *inst) {
+    return inst->wr_frames;
+}
+
+/** \brief Current fill in frames (produced minus consumed). */
+uint32_t audio_spdif_ring_fill_frames(audio_spdif_instance_t *inst);
+
+/** \brief Reset ring pointers and accounting. DMA must be stopped. */
+void audio_spdif_ring_reset(audio_spdif_instance_t *inst);
+
+/** \brief Group re-anchor primitive: advance the write position by
+ * `frames` without writing audio (the skipped region already carries
+ * erase-ahead silence). Counted in underrun_frames. The caller applies
+ * the SAME skip to every enabled slot so inter-slot alignment holds.
+ */
+void audio_spdif_ring_skip(audio_spdif_instance_t *inst, uint32_t frames);
+
+// Extend the erased (silence) region toward one full ring ahead of the
+// reader, bounded by max_frames per call. Keeps a stalled producer from
+// ever looping stale ring content; cheap no-op while streaming.
+void audio_spdif_ring_silence_pump(audio_spdif_instance_t *inst, uint32_t max_frames);
+
+/** \brief Select a block's encoder: true = 16-instruction PIO biphase encoder,
+ * false = 4-instruction NRZI program with software words. Applied at the next
+ * program load (first setup after the block's last teardown); instances already
+ * set up keep their format. Cannot share a block with the I2S extclk program. */
+void audio_spdif_select_encoder(uint pio_index, bool pio_bmc);
+
+/** \brief Encoder currently loaded on a block: 1 = PIO encoder, 0 = NRZI
+ * program, -1 = no program loaded (no instance set up on that block). */
+int audio_spdif_loaded_encoder(uint pio_index);
 
 /** \brief Enable multiple S/PDIF instances with synchronized PIO start
  * \ingroup audio_spdif
@@ -209,32 +244,22 @@ void audio_spdif_enable_sync(audio_spdif_instance_t *instances[], uint count);
 /*! \brief Prepare-only half of audio_spdif_enable_sync
  * \ingroup pico_audio_spdif_multi
  *
- * Primes DMA / IRQ refcounts and marks the instances enabled without
+ * Rewinds the SMs, arms the ring DMAs and marks the instances enabled without
  * starting the SMs; returns the SM mask for the shared PIO block so the
  * caller can perform one combined pio_enable_sm_mask_in_sync (used by the
  * I2S clock-slave path to gate the start on an external LRCLK edge).
  */
 uint32_t audio_spdif_enable_sync_prepare(audio_spdif_instance_t *instances[], uint count);
 
-/*! \brief Eagerly program the instance's PIO clock divider for a sample rate
+/*! \brief Program the instance's PIO clock divider for a sample rate
  * \ingroup pico_audio_spdif_multi
  *
  * Recomputes and writes the nominal divider for \p sample_freq and updates
  * the instance's rate bookkeeping (inst->freq) and the IEC 60958-3 channel
- * status rate byte.  The normal divider update is lazy (wrap_consumer_take,
- * gated on a rate mismatch against inst->freq); callers that trim the SM
- * divider behind the library's back (input clock servos) use this to restore
- * nominal even when the rate value is unchanged.
+ * status rate byte.  Nothing retunes lazily, so a rate change must call this
+ * for every set-up instance and then restart the outputs in sync.
  */
 void audio_spdif_apply_pio_frequency(audio_spdif_instance_t *inst, uint32_t sample_freq);
-
-/** \brief Enable/disable DMA-starvation monitoring
- * \ingroup audio_spdif
- *
- * When enabled, the driver counts consumer-empty DMA starts (silence fallback).
- * Intended for dropout diagnostics during active USB streaming.
- */
-void audio_spdif_set_starvation_monitoring(bool enabled);
 
 /** \brief Reset DMA-starvation counters
  * \ingroup audio_spdif
@@ -250,18 +275,6 @@ uint32_t audio_spdif_get_dma_starvations(void);
  * \ingroup audio_spdif
  */
 uint32_t audio_spdif_get_dma_starvations_instance(uint index);
-
-/** \brief Adjust the DMA IRQ enable reference count for a given IRQ line.
- * \ingroup audio_spdif
- *
- * External subsystems sharing the same DMA IRQ line (e.g. SPDIF RX) must
- * call this to prevent audio_spdif_set_enabled(false) from disabling the
- * entire IRQ line while the external subsystem still needs it.
- *
- * \param dma_irq  DMA IRQ index (0 or 1)
- * \param delta    +1 to hold the IRQ enabled, -1 to release
- */
-void audio_spdif_irq_refcount_adjust(uint dma_irq, int delta);
 
 #ifdef __cplusplus
 }

@@ -27,10 +27,10 @@ FLASH_LO, FLASH_HI = 0x10000000, 0x20000000  # XIP flash window
 ROM_HI = 0x00008000                          # bootrom below here is always fine
 
 RAM_LEN = {"rp2040": 262144, "rp2350": 524288}
-# rp2350 raised 64K -> 72K for the ADAT input receiver (2026-07-13): the
-# RAM-pinned decode path (adat_input_poll + rate machine + shared servo)
-# adds ~3 KB of deliberately hot code.
-DATA_BUDGET = {"rp2040": 61440, "rp2350": 73728}
+# RAM-resident code+data budgets, set about 2.5 KB above the measured image.
+# Raise deliberately and record the measured numbers in current_architecture.md
+# "Memory Layout" (history of every raise is there).
+DATA_BUDGET = {"rp2040": 72704, "rp2350": 100352}
 
 # Flash callees that are cold-path-only and safe for a hot caller to reference.
 WHITELIST = {
@@ -59,6 +59,8 @@ COMMON = [
     ("pdm_core1_entry", False),
     ("pdm_processing_loop", True),
     ("pdm_push_sample", False),
+    ("pdm_ring_free_slots", False),
+    ("pdm_queue_is_draining", False),
     ("pdm_get_dma_fill_pct", False),
     ("pdm_get_ring_fill_pct", False),
     ("eq_worker_loop", True),
@@ -66,15 +68,25 @@ COMMON = [
     ("_check_block", True),
     ("_dma_done_and_restart", True),
     ("spdif_rx_callback_func", False),
-    # Output DMA IRQ handlers (primary streaming interrupts).
-    ("audio_spdif_dma_irq_handler", True),
-    ("audio_i2s_dma_irq_handler", True),
-    ("take_audio_buffer", False),
-    ("give_audio_buffer", False),
-    ("get_free_audio_buffer", True),
-    ("get_full_audio_buffer", True),
-    ("queue_full_audio_buffer", True),
-    ("queue_free_audio_buffer", True),
+    # Output rings: block writers, group admission and the silence pumps.
+    ("audio_spdif_ring_write_s32", False),
+    ("audio_spdif_ring_consumed_words", False),
+    ("audio_spdif_ring_silence_pump", False),
+    ("audio_spdif_ring_skip", False),
+    ("audio_i2s_ring_write_s32", False),
+    ("audio_i2s_ring_consumed_words", False),
+    ("audio_i2s_ring_silence_pump", False),
+    ("audio_i2s_ring_skip", False),
+    ("output_rings_pre_give", True),
+    ("output_rings_write_block", True),
+    ("output_rings_idle_pump", False),
+    ("output_rings_stamp_silence_ahead", False),
+    ("output_rings_stall_nvic_mask", False),
+    ("output_rings_stall_irq", False),
+    # Words a DMA reads while XIP is down; a flash-resident one stalls the DMA.
+    ("slot_ring_store", False),
+    ("fbdivs", False),
+    ("fbdivs_addr", False),
     ("usbd_edpt_xfer", False),
     ("dcd_int_handler", True),
     ("dcd_event_handler", False),
@@ -92,9 +104,10 @@ COMMON = [
     ("hardware_alarm_set_target", True),
     # Steady-state servo and SPDIF-input poll path.
     ("clock_get_hz", False),
-    ("audio_i2s_mck_set_divider", False),
-    ("spdif_rx_read_fifo", False),
-    ("spdif_rx_get_fifo_count", False),
+    # Live-tail variants; the plain read_fifo/get_fifo_count are internal-only
+    # since the input path went word-granular and may be inlined/gc'd away.
+    ("spdif_rx_read_fifo_live", False),
+    ("spdif_rx_get_fifo_count_live", False),
     # Notify ring: drained from the USB ISR while parameters change.
     ("notify_has_pending_for", False),
     ("notify_peek_next_for", False),
@@ -108,12 +121,22 @@ COMMON = [
     ("xover_process_channel_block", False),
     ("crossfeed_process_pair_block", False),
     ("crossfeed_process_pairs", False),
+    ("tube_process_output_block", False),
+    ("limiter_packet_begin", False),
+    ("limiter_process_outputs", False),
+    ("limiter_packet_end", False),
+    ("limiter_reset_all", False),
     ("leveller_process_block", False),
     ("update_buffer_watermarks", True),
     ("get_slot_consumer_fill", False),
     # Signal generator: siggen_render runs in the block pipeline; the synth
     # helpers below are file-static and may be inlined (static_ok).
     ("siggen_render", False),
+    # Spectrum analyser: the taps run inside the meter loops on both cores;
+    ("rta_packet_begin", False),
+    ("rta_packet_end", False),
+    ("rta_tap", False),
+    ("rta_bass_push", False),
     ("osc_sin", True),
     ("blep", True),
     ("synth_sine", True),
@@ -146,10 +169,17 @@ RP2350_EXTRA = [
     # (folded into dsp_process_channel_block on RP2040).
     ("dspi_set_clkdiv", False),
     ("dsp_process_channel", False),
+    # Shared cascade walker behind the PEQ and crossover block kernels.
+    ("dsp_cascade_block", False),
     # Compiler/newlib mem ops; kept in RAM by the linker script exclusions.
     ("memset", False),
     ("memcpy", False),
     ("memmove", False),
+    ("adat_ring_base_holder", False),
+    # ADAT keep-alive and skip mirror run from ring admission and the stall alarm.
+    ("adat_output_keepalive", False),
+    ("adat_output_on_slot_skip", False),
+    ("output_ring_fill_signed", False),
 ]
 
 # RP2040 float / integer-divider shims. Their linker names vary by build; the
@@ -171,6 +201,9 @@ RP2040_EXTRA = [
     ("__wrap___aeabi_idivmod", False),
     ("__wrap___aeabi_uidiv", False),
     ("__wrap___aeabi_uidivmod", False),
+    # Reload-channel source words (RP2040 has no ENDLESS DMA mode).
+    ("spdif_ring_words_const", False),
+    ("i2s_ring_words_const", False),
 ]
 
 LOOPBACK_EXTRA = [
@@ -183,17 +216,10 @@ LOOPBACK_EXTRA = [
 # Core-1 roots for the literal-pool scan (Check B2).
 CORE1_ROOTS = ["pdm_core1_entry", "pdm_processing_loop", "eq_worker_loop"]
 
-# Flash-window roots for the literal-pool scan (Check B2).
-#
-# These two output DMA completion handlers are the only interrupts left
-# unmasked across a flash erase/program (flash_irq_blackout_begin/end in
-# flash_storage.c), which is what keeps every output slot clocking framed
-# silence instead of freezing mid-frame.  XIP is unavailable while they run, so
-# neither they nor anything they call may touch flash — not via a branch (Check
-# B covers that) and not via a literal-pool pointer into flash-range data,
-# which is what this scan catches.  A missing root is a hard failure: it means
-# the handler is no longer RAM-resident and the blackout would fault.
-FLASH_WINDOW_ROOTS = ["audio_spdif_dma_irq_handler", "audio_i2s_dma_irq_handler"]
+# Flash-window roots for the literal-pool scan (Check B2): the output-ring stall
+# alarm is the only interrupt left unmasked across a flash erase/program, and
+# runs with XIP down.  A missing or flash-resident root is a hard failure.
+FLASH_WINDOW_ROOTS = ["output_rings_stall_irq"]
 
 BRANCH_MNEMONICS = {"bl", "blx", "b", "b.w", "b.n"}
 
@@ -203,6 +229,12 @@ B2_LITERAL_WHITELIST = {
     "multicore_lockout_victim_init",
     "__VECTOR_TABLE",
     "__vectors",
+}
+
+# Check B2: numeric constants that only happen to fall in the flash window, keyed
+# by (function, value).  A ring geometry change moves the value and fails safe.
+B2_CONSTANT_WHITELIST = {
+    ("audio_i2s_ring_consumed_words", 0x1E847FFF): "I2S half-ring lap threshold, RING_WORDS/2 * 1e6 - 1",
 }
 
 # ---------------------------------------------------------------------------
@@ -479,7 +511,7 @@ def check_elf(elf, baseline):
         if not ram_matches:
             where = "not found" if not matches else "not in RAM"
             lines.append("  FAIL  flash-window root %s %s (must be RAM-resident: "
-                         "it services output DMA while flash is unavailable)" % (name, where))
+                         "it runs while flash is unavailable)" % (name, where))
             b2_fail += 1
             continue
         for s in ram_matches:
@@ -492,7 +524,9 @@ def check_elf(elf, baseline):
         for (waddr, val) in f["words"]:
             if in_flash(val):
                 wname = nearest_symbol(sorted_addrs, val)
-                if wname in B2_LITERAL_WHITELIST:
+                if (f["name"], val) in B2_CONSTANT_WHITELIST:
+                    lines.append("  INFO  %s @0x%08x -> .word 0x%08x (constant: %s)" % (f["name"], waddr, val, B2_CONSTANT_WHITELIST[(f["name"], val)]))
+                elif wname in B2_LITERAL_WHITELIST:
                     lines.append("  INFO  %s @0x%08x -> .word 0x%08x (%s; init-time only, whitelisted)" % (f["name"], waddr, val, wname))
                 else:
                     lines.append("  FAIL  %s @0x%08x -> .word 0x%08x (FLASH pointer, near %s)" % (f["name"], waddr, val, wname))
@@ -508,11 +542,17 @@ def check_elf(elf, baseline):
     bss = sec.get(".bss", 0)
     vtab = sec.get(".ram_vector_table", 0)
     heap = sec.get(".heap", 0)
-    ram_used = vtab + data + bss + heap
+    rings = sec.get(".slot_rings", 0)
+    ram_used = vtab + data + bss + heap + rings
     free_ram = RAM_LEN[platform] - ram_used
+    # Heap left for runtime allocation (nothing allocates today): __HeapLimit
+    # minus end, which also counts the alignment gaps the sum above ignores.
+    sym_addr = {s["name"]: s["addr"] for s in syms}
+    heap_free = sym_addr.get("__HeapLimit", 0) - sym_addr.get("end", 0)
     flash_code = sec.get(".text", 0) + sec.get(".rodata", 0) + sec.get(".boot2", 0)
-    lines.append("  .data=%d  .bss=%d  vtab=%d  heap=%d  ram_used=%d  free_ram=%d" %
-                 (data, bss, vtab, heap, ram_used, free_ram))
+    lines.append("  .data=%d  .bss=%d  vtab=%d  heap=%d  slot_rings=%d  ram_used=%d  free_ram=%d" %
+                 (data, bss, vtab, heap, rings, ram_used, free_ram))
+    lines.append("  heap_free (__HeapLimit - end, before runtime allocation)=%d" % heap_free)
     lines.append("  flash_code (.text+.rodata%s)=%d" %
                  ("+.boot2" if ".boot2" in sec else "", flash_code))
 

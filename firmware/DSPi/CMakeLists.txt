@@ -5,8 +5,20 @@ add_compile_options(-O2)
 
 # Use -O3 for DSP-critical files
 set_source_files_properties(
-    dsp_pipeline.c usb_audio.c vendor_commands.c audio_pipeline.c crossfeed.c loudness.c psybass.c leveller.c crossover.c spdif_input.c i2s_input.c input_servo.c lg_sound_sync.c dac_hw_mute.c siggen.c upmix.c adat_output.c adat_input.c
+    usb_audio.c vendor_commands.c audio_pipeline.c crossfeed.c loudness.c psybass.c leveller.c crossover.c spdif_input.c i2s_input.c input_servo.c lg_sound_sync.c dac_hw_mute.c siggen.c upmix.c adat_output.c adat_input.c
     PROPERTIES COMPILE_FLAGS "-O3"
+)
+
+# dsp_pipeline.c is the only TU emitting the EQ kernels (inlined into
+# dsp_cascade_block). -ffp-contract=off is a measured 14-24% win there; M33
+# VFMA occupies the FPU ~2-2.5 cycles vs 1 for VMUL/VADD. subharm.c gets the
+# same flag on a static estimate (~9% fewer cycles, 25 -> 4 VMOVs); confirm on
+# the CPU meter. tube.c gets it on the same static-estimate basis (its shaper
+# is the same shape of short multiply-add chain); confirm on the CPU meter.
+# See "FP contraction" in Documentation/current_architecture.md.
+set_source_files_properties(
+    dsp_pipeline.c subharm.c tube.c
+    PROPERTIES COMPILE_FLAGS "-O3 -ffp-contract=off"
 )
 
 add_executable(DSPi
@@ -16,16 +28,22 @@ add_executable(DSPi
     adat_output.h
     audio_input.c
     audio_input.h
+    audio_clock_div.h
     audio_pipeline.c
     audio_pipeline.h
+    bg_job.c
+    bg_job.h
     bulk_params.c
     bulk_params.h
     config.h
     control_surfaces.c
     control_surfaces.h
+    control_surfaces_display.c
+    control_surfaces_display.h
     control_surfaces_ir.c
     control_surfaces_ir.h
     control_surfaces_nouns.c
+    clock_diag.c
     crossfeed.c
     crossfeed.h
     crossover.c
@@ -47,6 +65,8 @@ add_executable(DSPi
     i2s_input.h
     input_servo.c
     input_servo.h
+    input_source_names.c
+    input_source_names.h
     leveller.c
     leveller.h
     lg_sound_sync.c
@@ -56,12 +76,30 @@ add_executable(DSPi
     main.c
     notify.c
     notify.h
+    output_latency.c
+    output_latency.h
     pdm_generator.c
     pdm_generator.h
     psybass.c
     psybass.h
+    subharm.c
+    subharm.h
+    tube.c
+    tube.h
+    limiter.c
+    limiter.h
     siggen.c
     siggen.h
+    rta_bass.c
+    rta_bass.h
+    rta_bass_tables.h
+    rta.c
+    rta.h
+    rta_fft.c
+    rta_fft.h
+    rta_tables.h
+    soft_vcxo.c
+    soft_vcxo.h
     spdif_input.c
     spdif_input.h
     uart_control.c
@@ -94,6 +132,22 @@ if (DSPI_LOOPBACK)
     target_compile_definitions(DSPi PRIVATE DSPI_LOOPBACK)
 endif()
 
+# DSPI_CLOCK_DIAG (bench instrumentation): clock/servo/ring diagnostics and
+# the REQ_GET_CLOCK_DIAG (0x82) snapshot read by tools/clkdiag_poll.py.
+# Release builds leave it OFF; 0x82 then answers with zero bytes.
+option(DSPI_CLOCK_DIAG "Build the clock/audio-path diagnostics (vendor GET 0x82)" OFF)
+if (DSPI_CLOCK_DIAG)
+    target_compile_definitions(DSPi PRIVATE DSPI_CLOCK_DIAG=1)
+endif()
+
+# DSPI_LOOP_PROF (bench instrumentation): worst time per main-loop section,
+# read through REQ_GET_STATUS 64+ (loop_prof.h). Release builds leave it OFF.
+option(DSPI_LOOP_PROF "Build the main-loop section profiler (REQ_GET_STATUS 64+)" OFF)
+if (DSPI_LOOP_PROF)
+    target_sources(DSPi PRIVATE loop_prof.c loop_prof.h)
+    target_compile_definitions(DSPi PRIVATE DSPI_LOOP_PROF=1)
+endif()
+
 if (PICO_PLATFORM STREQUAL "rp2040")
     # RP2040: SPDIF RX on PIO1 SM2 (SM0=PDM; SM1 free since MCK moved to
     # CLK_GPOUT). I2S RX reuses the same SM when SPDIF RX is inactive.
@@ -106,6 +160,9 @@ else()
     # RP2350: SPDIF RX on PIO2 (dedicated block, proven working).
     # I2S RX reuses the same SM when SPDIF RX is inactive.
     target_compile_definitions(DSPi PRIVATE PICO_SPDIF_RX_PIO=2)
+    # Float bass kernel: same FP-contraction rule as dsp_pipeline.c (8 VFMAs -> 0,
+    # unmeasured). RP2040's fixed-point build keeps -O2; -O3 only added 1.6 KB of RAM code.
+    set_source_files_properties(rta_bass.c PROPERTIES COMPILE_FLAGS "-O3 -ffp-contract=off")
 endif()
 # PICO_FLASH_SPI_CLKDIV=6 is set at the top-level CMakeLists so it reaches
 # the boot2 build (target-level defines don't propagate to it).
@@ -127,22 +184,31 @@ pico_generate_pio_header(DSPi ${CMAKE_CURRENT_SOURCE_DIR}/adat_input.pio)
 
 target_include_directories(DSPi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
+
+# Git build stamp, regenerated on EVERY build so the header tracks the
+# checkout rather than the last configure. The script writes only on change,
+# so dependents recompile only when the hash, dirty state, or date moved.
+set(BUILD_INFO_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.h)
+add_custom_target(dspi_build_info
+    COMMAND ${CMAKE_COMMAND}
+        -DREPO_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+        -DOUT_FILE=${BUILD_INFO_HEADER}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/gen_build_info.cmake
+    BYPRODUCTS ${BUILD_INFO_HEADER}
+    COMMENT "Stamping git build info"
+    VERBATIM)
+add_dependencies(DSPi dspi_build_info)
 
 target_compile_definitions(DSPi PRIVATE
     AUDIO_FREQ_MAX=48000
 
-    # S/PDIF output configuration (pins defined in config.h)
+    # S/PDIF output configuration (pins defined in config.h).  The output
+    # rings use no DMA IRQ.
     PICO_AUDIO_SPDIF_PIO=0
-    PICO_AUDIO_SPDIF_DMA_IRQ=1
-    # I2S TX on DMA_IRQ_0 — must stay separate from SPDIF TX (DMA_IRQ_1)
-    # to avoid cross-driver IRQ gating between the two output libraries.
-    PICO_AUDIO_I2S_DMA_IRQ=0
 
-    # S/PDIF RX on DMA_IRQ_1 with SPDIF TX. Our library patches ensure
-    # safe coexistence: private irq_handler_registered flag (not
-    # irq_has_shared_handler), removed irq_set_enabled in teardown,
-    # interrupt-safe _spdif_rx_common_end.
+    # S/PDIF RX: the only DMA IRQ user (spdif_input_init sets its priority).
     PICO_SPDIF_RX_DMA_IRQ=1
 
     # RAM-places the TinyUSB rp2040-port IRQ path; both platforms use this USB port.

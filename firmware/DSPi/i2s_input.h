@@ -57,8 +57,13 @@ void i2s_input_resync(void);
 // Returns number of stereo frames processed.
 uint32_t i2s_input_poll(void);
 
-// Push one silent block through the pipeline to prefill the output consumer
-// pools. Used only during a slave-role prefill, where the input is clocked by
+// Drop the input received but not yet delivered, on every pair alike. Prefill
+// start only: nothing has been rendered since the outputs stopped, so the
+// stream simply starts later; see current_architecture.md "Output Latency".
+void i2s_input_discard_queued(void);
+
+// Push one silent block through the pipeline to prefill the output slot
+// rings. Used only during a slave-role prefill, where the input is clocked by
 // an I2S output and so cannot supply samples while the outputs are drained.
 void i2s_input_prefill_silence(uint32_t frames);
 
@@ -115,10 +120,6 @@ bool i2s_slave_check_rate_change(void);
 
 I2sSlaveState i2s_slave_get_state(void);
 uint32_t i2s_slave_get_detected_rate(void);
-
-// Last servo-applied SPDIF TX divider (16.8), 0 unless LOCKED. Consumed by
-// adat_output_resync() so ADAT re-arms on the servoed divider.
-uint32_t i2s_slave_current_tx_divider(void);
 
 void i2s_slave_get_status(I2sSlaveStatusPacket *out);
 

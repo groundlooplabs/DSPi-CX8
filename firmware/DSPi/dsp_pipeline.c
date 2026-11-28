@@ -3,8 +3,10 @@
 #include "dsp_pipeline.h"
 #include "dsp_svf.h"
 #include "dsp_biquad.h"
+#include "dsp_cascade.h"
 #include "dcp_inline.h"
 #include "crossover.h"
+#include "output_latency.h"   // output_ring_target_frames (sub alignment)
 
 static inline bool is_filter_flat(const EqParamPacket *p) {
     if (p->type == FILTER_FLAT) return true;
@@ -356,6 +358,7 @@ void dsp_init_default_filters() {
 #endif
             filter_recipes[ch][b].channel = ch;
             filter_recipes[ch][b].band = b;
+            filter_recipes[ch][b].bypass = 0;
             filter_recipes[ch][b].type = FILTER_FLAT;
             filter_recipes[ch][b].freq = 1000.0f;
             filter_recipes[ch][b].Q = 0.707f;
@@ -378,14 +381,18 @@ void dsp_update_delay_samples(float sample_rate) {
         // Get delay_ms from the corresponding EQ channel (CH_OUT_1 + out)
         float delay_ms = channel_delays_ms[CH_OUT_1 + out];
 
-        // PDM sub needs alignment compensation (last delay channel)
+        // PDM sub needs alignment compensation (last delay channel); negative
+        // when the target is under the PDM buffer (see config.h PDM_BUFFER_SAMPLES).
         if (out == NUM_DELAY_CHANNELS - 1) {
-            float align_ms = (float)SUB_ALIGN_SAMPLES / sample_rate * 1000.0f;
+            int align = (int)output_ring_target_frames - PDM_BUFFER_SAMPLES;
+            float align_ms = (float)align / sample_rate * 1000.0f;
             delay_ms += align_ms;
         }
 
+        // Cap at MAX-1: a delay of exactly MAX_DELAY_SAMPLES reads the slot just
+        // written, i.e. zero delay.  Sub hits the cap early by its alignment (see doc).
         int32_t samples = (int32_t)(delay_ms * sample_rate / 1000.0f);
-        if (samples > MAX_DELAY_SAMPLES) samples = MAX_DELAY_SAMPLES;
+        if (samples > MAX_DELAY_SAMPLES - 1) samples = MAX_DELAY_SAMPLES - 1;
         if (samples < 0) samples = 0;
         channel_delay_samples[out] = samples;
 
@@ -444,14 +451,46 @@ float dsp_process_channel(Filter * __restrict filters, float input, uint8_t chan
     return sample;
 }
 
-DSP_TIME_CRITICAL
-void dsp_process_channel_block(Filter * __restrict filters, float * __restrict samples,
-                               uint32_t count, uint8_t channel) {
-    uint8_t num_bands = channel_band_counts[channel];
+// A/B knob: 1 fuses shelf/Linkwitz SVF pairs (the generic arm), 0 leaves them
+// as singles.  Both settings are bit-identical; this only trades RAM text for
+// speed on the generic arm.
+#define DSPI_FUSE_GENERIC_SVF_PAIRS 1
 
-    for (int band = 0; band < num_bands; band++) {
-        Filter *f = &filters[band];
-        if (f->bypass) continue;
+DSP_TIME_CRITICAL
+void dsp_cascade_block(Filter * __restrict sections, uint32_t num_sections,
+                       float * __restrict samples, uint32_t count) {
+    uint32_t i = 0;
+
+    while (i < num_sections) {
+        Filter *f = &sections[i];
+        if (f->bypass) { i++; continue; }
+
+        // Bypassed sections are skipped without breaking the pair around them;
+        // section order is preserved exactly.
+        uint32_t j = i + 1;
+        while (j < num_sections && sections[j].bypass) j++;
+
+        // Second-order sections fuse only with a partner on the same path AND
+        // in the same kernel arm, so each keeps its specialized op count and
+        // still saves a load/store per sample.  A cross-arm pair would force
+        // the generic mix on a specialized section and cost more than it saves.
+        if (!f->first_order && j < num_sections) {
+            Filter *fn = &sections[j];
+            if (!fn->first_order && fn->use_svf == f->use_svf) {
+                if (!f->use_svf) {
+                    dsp_biquad_second_order_x2(f, fn, samples, count);
+                    i = j + 1;
+                    continue;
+                }
+                DspSvfArm arm = dsp_svf_arm_class(f);
+                if (arm == dsp_svf_arm_class(fn) &&
+                    (DSPI_FUSE_GENERIC_SVF_PAIRS || arm != DSP_SVF_ARM_GENERIC)) {
+                    dsp_svf_second_order_x2(f, fn, samples, count);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
 
         if (f->use_svf) {
             if (f->first_order)
@@ -464,7 +503,14 @@ void dsp_process_channel_block(Filter * __restrict filters, float * __restrict s
             else
                 dsp_biquad_second_order(f, samples, count);
         }
+        i++;
     }
+}
+
+DSP_TIME_CRITICAL
+void dsp_process_channel_block(Filter * __restrict filters, float * __restrict samples,
+                               uint32_t count, uint8_t channel) {
+    dsp_cascade_block(filters, channel_band_counts[channel], samples, count);
 }
 #else
 // RP2040: Per-sample implemented in dsp_process_rp2040.S

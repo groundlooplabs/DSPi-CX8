@@ -6,6 +6,7 @@
 #include "config.h"
 #include "dac_hw_mute.h"        // DacHwMuteConfig (stored in PresetDirectory)
 #include "control_surfaces.h"   // CsFlashConfig (stored in PresetDirectory)
+#include "input_source_names.h" // INPUT_SOURCE_NAME_LEN (stored in PresetDirectory)
 
 // Legacy result codes (used by flash_save_params and the preset/boot API)
 #define FLASH_OK            0
@@ -104,25 +105,55 @@ float preset_get_saved_master_volume(void);
 void preset_set_dac_hw_mute(const DacHwMuteConfig *cfg);
 void preset_get_dac_hw_mute(DacHwMuteConfig *out);
 
+// Output latency option (OutputLatencyId; device-global, directory-stored, V23+).
+// The setter writes flash: main loop only, inside a flash write bracket.
+void preset_set_output_latency(uint8_t id);
+uint8_t preset_get_output_latency(void);
+
+// Input source names (V24+) and the board name (V25+), device-global.  Getters
+// point into the RAM cache (valid until the next directory write).  The setter
+// writes the masked sources plus device_name when non-NULL in one flush: main
+// loop only, inside a flash write bracket.
+const char *preset_stored_input_source_name(uint8_t src);
+uint8_t preset_set_input_source_names(uint8_t mask,
+                                      const char names[][INPUT_SOURCE_NAME_LEN],
+                                      const char *device_name);
+const char *preset_stored_device_name(void);
+
 // External control-interface config (UART/I2C, board-level, directory-stored,
 // V6+).  Setter is synchronous and main-loop only; a NULL pointer leaves that
 // interface's stored config unchanged.  Getter copies out; either may be NULL.
 void preset_set_ctrl_iface(const UartCtrlConfig *uart, const I2cCtrlConfig *i2c);
 void preset_get_ctrl_iface(UartCtrlConfig *uart_out, I2cCtrlConfig *i2c_out);
 
-// Control Surfaces bindings (board-level, directory-stored, V7+).  Getter
-// copies out of the RAM cache; bindings persist only through
-// preset_set_cs_all below (the REQ_CS_SAVE path).
-void preset_get_cs_config(CsFlashConfig *out);
+// Control Surfaces bindings (board-level, directory-stored, V7+), read in
+// place from the RAM cache: valid until the next directory write, main loop
+// only.  Bindings persist only through preset_set_cs_all below (REQ_CS_SAVE).
+const CsFlashConfig *preset_stored_cs_config(void);
 
-// Control Surfaces IR command table (board-level, directory-stored, V11+).
-// Getter copies out of the RAM cache.  preset_set_cs_all persists bindings,
-// IR commands and slot names together in one directory-sector write (the
-// REQ_CS_SAVE path); synchronous and main-loop only, caller has validated
-// all three.  Returns PRESET_OK or PRESET_ERR_*.
-void preset_get_cs_ir_config(CsIrConfig *out);
+// Control Surfaces IR command table (board-level, directory-stored, V11+),
+// read in place like the bindings.  preset_set_cs_all persists bindings,
+// IR commands, slot names, groups, macros, the display blob and the aux output
+// table together in one directory-sector write (the REQ_CS_SAVE path);
+// synchronous and main-loop only, caller has validated all seven.  Returns
+// PRESET_OK or PRESET_ERR_*.
+const CsIrConfig *preset_stored_cs_ir_config(void);
+
+// Control Surfaces target groups and macros (board-level, directory-stored,
+// V18+).  Getters copy out of the RAM cache; both persist only through
+// preset_set_cs_all below.
+void preset_get_cs_groups(CsGroupConfig *out);
+void preset_get_cs_macros(CsMacroConfig *out);
+
+// Control Surfaces display config and page table (board-level, directory-
+// stored, V19+).  Getter copies out of the RAM cache; persists only through
+// preset_set_cs_all below.
+void preset_get_cs_display(CsDisplayFlash *out);
+
 uint8_t preset_set_cs_all(const CsFlashConfig *cfg, const CsIrConfig *ir,
-                          const char (*names)[CS_NAME_LEN]);
+                          const char (*names)[CS_NAME_LEN],
+                          const CsGroupConfig *groups, const CsMacroConfig *macros,
+                          const CsDisplayFlash *display);
 
 // Control Surfaces slot names (board-level, directory-stored, V10+).  User
 // labels for what each control slot is for; independent of the bindings

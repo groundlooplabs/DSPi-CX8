@@ -1,6 +1,7 @@
 #include <math.h>
 #include <string.h>
 #include "loudness.h"
+#include "bg_job.h"
 
 // Double-buffered loudness coefficient tables
 LoudnessCoeffs loudness_tables[2][LOUDNESS_VOL_STEPS][LOUDNESS_BIQUAD_COUNT];
@@ -170,52 +171,95 @@ static void compute_shelf_coeffs(float freq, float Q, float gain_db,
 // Table Recomputation (called from main loop, not time-critical)
 // ----------------------------------------------------------------------------
 
-void loudness_recompute_table(float ref_spl, float intensity_pct, float sample_rate) {
-    if (sample_rate < 1.0f) sample_rate = 48000.0f;
-
-    // Clamp ref_spl to valid range
-    if (ref_spl < LOUDNESS_REF_SPL_MIN) ref_spl = LOUDNESS_REF_SPL_MIN;
-    if (ref_spl > LOUDNESS_REF_SPL_MAX) ref_spl = LOUDNESS_REF_SPL_MAX;
-
-    // Write into the INACTIVE buffer
-    uint8_t write_buf = 1 - active_buf;
-
+// One volume step's two shelves.
+static void compute_vol_step(int vol_idx, float ref_spl, float intensity_pct, float sample_rate,
+                             LoudnessCoeffs out[LOUDNESS_BIQUAD_COUNT]) {
     // Low shelf: fc=200 Hz, Q=0.707
     // High shelf: fc=6000 Hz, Q=0.707
     static const float shelf_freq[2] = { 200.0f, 6000.0f };
     static const float shelf_Q = 0.707f;
 
-    for (int vol_idx = 0; vol_idx < LOUDNESS_VOL_STEPS; vol_idx++) {
-        // Volume in dB: index 0 = -60 dB (silent), index 60 = 0 dB
-        float vol_db = (float)(vol_idx - 60);
+    // Volume in dB: index 0 = -60 dB (silent), index 60 = 0 dB
+    float vol_db = (float)(vol_idx - 60);
 
-        // Effective phon = ref_spl + vol_db, clamped to [20, ref_spl]
-        float effective_phon = ref_spl + vol_db;
-        if (effective_phon < 20.0f) effective_phon = 20.0f;
-        if (effective_phon > ref_spl) effective_phon = ref_spl;
+    // Effective phon = ref_spl + vol_db, clamped to [20, ref_spl]
+    float effective_phon = ref_spl + vol_db;
+    if (effective_phon < 20.0f) effective_phon = 20.0f;
+    if (effective_phon > ref_spl) effective_phon = ref_spl;
 
-        // Low shelf gain from ISO 226 at 50 Hz
-        float low_gain_db = loudness_compensation_db(
-            ISO_50_TF, ISO_50_AF, ISO_50_LU,
-            ref_spl, effective_phon, intensity_pct);
+    // Low shelf gain from ISO 226 at 50 Hz
+    float low_gain_db = loudness_compensation_db(
+        ISO_50_TF, ISO_50_AF, ISO_50_LU,
+        ref_spl, effective_phon, intensity_pct);
 
-        // High shelf gain from ISO 226 at 10 kHz
-        float high_gain_db = loudness_compensation_db(
-            ISO_10K_TF, ISO_10K_AF, ISO_10K_LU,
-            ref_spl, effective_phon, intensity_pct);
+    // High shelf gain from ISO 226 at 10 kHz
+    float high_gain_db = loudness_compensation_db(
+        ISO_10K_TF, ISO_10K_AF, ISO_10K_LU,
+        ref_spl, effective_phon, intensity_pct);
 
-        // Compute low shelf biquad coefficients
-        compute_shelf_coeffs(shelf_freq[0], shelf_Q, low_gain_db,
-                           0, sample_rate,
-                           &loudness_tables[write_buf][vol_idx][0]);
+    compute_shelf_coeffs(shelf_freq[0], shelf_Q, low_gain_db, 0, sample_rate, &out[0]);
+    compute_shelf_coeffs(shelf_freq[1], shelf_Q, high_gain_db, 1, sample_rate, &out[1]);
+}
 
-        // Compute high shelf biquad coefficients
-        compute_shelf_coeffs(shelf_freq[1], shelf_Q, high_gain_db,
-                           1, sample_rate,
-                           &loudness_tables[write_buf][vol_idx][1]);
-    }
+// Build in progress into the inactive buffer; the active one stays live until
+// the swap, and a new begin simply restarts the build.
+static struct {
+    uint8_t next;
+    uint8_t write_buf;
+    bool    done;          // swapped since the last loudness_recompute_take_done()
+    float   ref_spl, intensity_pct, sample_rate;
+} build;
 
-    // Atomic swap: update active table pointer
-    active_buf = write_buf;
+static void build_begin(float ref_spl, float intensity_pct, float sample_rate) {
+    if (sample_rate < 1.0f) sample_rate = 48000.0f;
+    if (ref_spl < LOUDNESS_REF_SPL_MIN) ref_spl = LOUDNESS_REF_SPL_MIN;
+    if (ref_spl > LOUDNESS_REF_SPL_MAX) ref_spl = LOUDNESS_REF_SPL_MAX;
+    build.next = 0;
+    build.write_buf = (uint8_t)(1 - active_buf);
+    build.ref_spl = ref_spl;
+    build.intensity_pct = intensity_pct;
+    build.sample_rate = sample_rate;
+}
+
+// One volume step; true once the table is complete and swapped in.
+static bool build_one(void) {
+    compute_vol_step(build.next, build.ref_spl, build.intensity_pct, build.sample_rate,
+                     loudness_tables[build.write_buf][build.next]);
+    if (++build.next < LOUDNESS_VOL_STEPS) return false;
+    active_buf = build.write_buf;
     loudness_active_table = loudness_tables[active_buf];
+    return true;
+}
+
+// Volume steps all cost the same, so the last one predicts the next.
+static bool build_job_step(void *ctx, uint32_t deadline_us) {
+    (void)ctx;
+    uint32_t prev = time_us_32();
+    while (!build_one()) {
+        uint32_t now = time_us_32(), unit_us = now - prev;
+        prev = now;
+        if (bg_out_of_time(deadline_us, unit_us)) return false;
+    }
+    build.done = true;
+    return true;
+}
+
+static BgJob build_job = { BG_JOB_LOUDNESS, build_job_step, NULL, false };
+
+void loudness_recompute_begin(float ref_spl, float intensity_pct, float sample_rate) {
+    build_begin(ref_spl, intensity_pct, sample_rate);
+    bg_job_register(&build_job);
+    bg_job_start(&build_job);
+}
+
+bool loudness_recompute_take_done(void) {
+    if (!build.done) return false;
+    build.done = false;
+    return true;
+}
+
+// Boot only: one blocking build before the main loop runs any job.
+void loudness_recompute_table(float ref_spl, float intensity_pct, float sample_rate) {
+    build_begin(ref_spl, intensity_pct, sample_rate);
+    while (!build_one()) {}
 }

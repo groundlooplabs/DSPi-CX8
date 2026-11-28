@@ -32,8 +32,7 @@
 #include "crossover.h"
 #include "config.h"
 #include "dsp_pipeline.h"   // Filter layout, FILTER_SHIFT, FILTER_LOWPASS/HIGHPASS
-#include "dsp_svf.h"
-#include "dsp_biquad.h"
+#include "dsp_cascade.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
@@ -43,9 +42,9 @@
 // Storage
 // =============================================================================
 
-XoverFilter   xover_filters[NUM_CHANNELS][MAX_XOVER_BANDS];
+XoverFilter   xover_filters[NUM_OUTPUT_CHANNELS][MAX_XOVER_BANDS];
 EqParamPacket xover_recipes[NUM_CHANNELS][MAX_XOVER_BANDS];
-bool          channel_xover_bypassed[NUM_CHANNELS];
+bool          output_xover_bypassed[NUM_OUTPUT_CHANNELS];
 
 // =============================================================================
 // Filter-type → metadata
@@ -681,13 +680,13 @@ void xover_design_filter(const EqParamPacket *recipe,
 // Init / recompute / bypass helpers
 // =============================================================================
 
-void xover_update_channel_bypass(uint8_t ch) {
-    if (ch >= NUM_CHANNELS) return;
+void xover_update_output_bypass(uint8_t out) {
+    if (out >= NUM_OUTPUT_CHANNELS) return;
     bool all = true;
     for (uint8_t b = 0; b < MAX_XOVER_BANDS; b++) {
-        if (!xover_filters[ch][b].bypass) { all = false; break; }
+        if (!xover_filters[out][b].bypass) { all = false; break; }
     }
-    channel_xover_bypassed[ch] = all;
+    output_xover_bypassed[out] = all;
 }
 
 void xover_init_default_filters(void) {
@@ -709,23 +708,27 @@ void xover_init_default_filters(void) {
             r->freq     = 1000.0f;
             r->Q        = 0.707f;
             r->gain_db  = 0.0f;
-
-            // Design with FILTER_FLAT yields a bypassed band.
-            xover_design_filter(r, &xover_filters[ch][i], 0.0f);
-            xover_filters[ch][i].bypass = true;
         }
-        channel_xover_bypassed[ch] = true;
+    }
+    for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
+        for (int i = 0; i < MAX_XOVER_BANDS; i++) {
+            // Design with FILTER_FLAT yields a bypassed band.
+            xover_design_filter(&xover_recipes[CH_OUT_1 + out][i],
+                                &xover_filters[out][i], 0.0f);
+            xover_filters[out][i].bypass = true;
+        }
+        output_xover_bypassed[out] = true;
     }
 }
 
 void xover_recalculate_all(float sample_rate) {
-    for (int ch = 0; ch < NUM_CHANNELS; ch++) {
+    for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
         for (int i = 0; i < MAX_XOVER_BANDS; i++) {
-            xover_design_filter(&xover_recipes[ch][i],
-                                &xover_filters[ch][i],
+            xover_design_filter(&xover_recipes[CH_OUT_1 + out][i],
+                                &xover_filters[out][i],
                                 sample_rate);
         }
-        xover_update_channel_bypass((uint8_t)ch);
+        xover_update_output_bypass((uint8_t)out);
     }
 }
 
@@ -736,33 +739,6 @@ void xover_recalculate_all(float sample_rate) {
 // =============================================================================
 
 #if PICO_RP2350
-DSP_TIME_CRITICAL
-static inline void apply_section_block(Filter * __restrict f,
-                                       float * __restrict samples,
-                                       uint32_t count) {
-    if (f->bypass) return;
-
-    if (f->use_svf) {
-        float a1 = f->sva1, a2 = f->sva2, a3 = f->sva3;
-        float m0 = f->svm0, m1 = f->svm1, m2 = f->svm2;
-        float ic1eq = f->svic1eq, ic2eq = f->svic2eq;
-        float *sp = samples;
-
-        if (f->first_order) {
-            dsp_svf_first_order(f, samples, count);
-            return;
-        }
-        dsp_svf_second_order(f, samples, count);
-        return;
-    }
-
-    if(f->first_order) {
-        dsp_biquad_first_order(f, samples, count);
-        return;
-    }
-    dsp_biquad_second_order(f, samples, count);
-}
-
 DSP_TIME_CRITICAL
 void xover_process_channel_block(XoverFilter *bands,
                                  float * __restrict samples,
@@ -775,9 +751,7 @@ void xover_process_channel_block(XoverFilter *bands,
         // past the sections[] array on the float path too.
         uint8_t n = band->num_sections;
         if (n > MAX_XOVER_BAND_SECTIONS) n = MAX_XOVER_BAND_SECTIONS;
-        for (uint8_t s = 0; s < n; s++) {
-            apply_section_block(&band->sections[s], samples, sample_count);
-        }
+        dsp_cascade_block(band->sections, n, samples, sample_count);
     }
 }
 #else

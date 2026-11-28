@@ -34,6 +34,7 @@
 
 #include "audio_input.h"
 #include "audio_pipeline.h"
+#include "input_capture_arena.h"
 #include "config.h"
 #include "usb_audio.h"
 #include "input_servo.h"
@@ -68,9 +69,6 @@ _Static_assert((ADAT_RX_RING_WORDS & ADAT_RX_RING_MASK) == 0,
 _Static_assert(ADAT_RX_RING_WORDS % ADAT_RX_FRAME_WORDS == 0,
                "ring must hold whole frames so laps preserve frame phase");
 
-// Batching: same rationale as I2S_INPUT_MIN_BLOCK (i2s_input.c); ~1 ms at 48k.
-#define ADAT_INPUT_MIN_BLOCK    48u
-
 // Sync/verify tuning
 #define ADAT_SYNC_VERIFY_FRAMES 8u     // consecutive good headers before LOCKED
 #define ADAT_HDR_FAIL_LIMIT     2u     // consecutive bad headers = lock loss
@@ -82,14 +80,16 @@ _Static_assert(ADAT_RX_RING_WORDS % ADAT_RX_FRAME_WORDS == 0,
 #define ADAT_RX_CLOCK_TIMEOUT_US 5000u     // safety net only; see rate machine
 #define ADAT_RX_LONG_HALF_US    8000000ull // long-window anchor rotation
 #define ADAT_RX_POLL_GAP_US     4000u      // stall guard (under ring fill time)
-#define ADAT_RX_SERVO_INTERVAL  1000       // main-loop iterations (~20 ms)
 
 // ============================================================================
 // STATE
 // ============================================================================
 
-static uint32_t __attribute__((aligned(ADAT_RX_RING_WORDS * 4u)))
-    adat_rx_ring[ADAT_RX_RING_WORDS];
+// The ring lives in the shared input-capture arena (input_capture_arena.h);
+// the ADAT receiver only runs while ADAT is the active input source.
+#define adat_rx_ring (input_capture_arena.adat_ring)
+_Static_assert(sizeof(input_capture_arena.adat_ring) == ADAT_RX_RING_WORDS * 4u,
+               "arena ADAT member must match the ADAT ring size");
 
 static volatile AdatInputState adat_rx_state = ADAT_INPUT_INACTIVE;
 static bool     adat_rx_running = false;
@@ -129,7 +129,7 @@ static uint64_t long_us[2];
 static uint64_t long_words[2];
 static bool     long_valid;
 static float    meas_hz_long;
-static uint32_t adat_rx_servo_skip;
+static uint32_t adat_rx_servo_last_us;   // servo tick gate (INPUT_SERVO_TICK_US)
 
 // Slave acquisition probes one exact decoder timing at a time. The DMA word
 // rate is not trustworthy while the decoder cell is wrong: the emitted stream
@@ -444,6 +444,8 @@ void adat_input_start(void) {
         return;
     }
 
+    input_arena_claim(INPUT_ARENA_ADAT);
+
     pio_sm_claim(ADAT_RX_PIO, ADAT_RX_SM);
     adat_rx_prog_offset = pio_add_program(ADAT_RX_PIO, &adat_rx_program);
     dma_channel_claim(ADAT_RX_DMA_CH);
@@ -504,12 +506,13 @@ void adat_input_start(void) {
     adat_rx_lock_count = adat_rx_loss_count = adat_rx_slip_count = 0;
     adat_rx_header_err = 0;
     hdr_fail_run = 0;
-    adat_rx_servo_skip = 0;
+    adat_rx_servo_last_us = time_us_32();
     uint64_t now = time_us_64();
     meas_last_poll_us = now;
     uint32_t widx = adat_rx_write_index();
     adat_rx_meas_arm(now, widx);
     adat_rx_resync_scan(widx);
+    input_servo_reset();   // tracking (re)starts from nominal
 
     if (adat_clock_mode == ADAT_CLOCK_MODE_SLAVE) {
         adat_rx_detected_rate = 0;
@@ -545,8 +548,20 @@ void adat_input_stop(void) {
     adat_rx_running = false;
     adat_rx_detected_rate = 0;
     meas_measured_hz = 0;
+    input_servo_reset();   // park the VCXO; no longer tracking
     adat_rx_set_state(ADAT_INPUT_INACTIVE);
+    input_arena_release(INPUT_ARENA_ADAT);
     printf("ADAT RX: stopped\n");
+}
+
+static uint32_t adat_input_queued_frames(void) {
+    if (!adat_rx_running || adat_rx_state != ADAT_INPUT_LOCKED) return 0;
+    uint32_t avail = (adat_rx_write_index() - rd_word) & ADAT_RX_RING_MASK;
+    return avail ? (avail - 1u) / ADAT_RX_FRAME_WORDS : 0;   // as the poll counts them
+}
+
+void adat_input_discard_queued(void) {
+    rd_word = (rd_word + adat_input_queued_frames() * ADAT_RX_FRAME_WORDS) & ADAT_RX_RING_MASK;
 }
 
 DSP_TIME_CRITICAL
@@ -604,7 +619,7 @@ uint32_t adat_input_poll(void) {
         }
         hdr_fail_run = 0;
         if (adat_rx_lock_count < 255) adat_rx_lock_count++;
-        input_servo_reset();   // force a full divider rewrite on first servo
+        // No servo reset: a relock holds the last-good trim (soft_vcxo_spec.md).
         adat_rx_set_state(ADAT_INPUT_LOCKED);
         return 0;
     }
@@ -622,8 +637,11 @@ uint32_t adat_input_poll(void) {
 
     // Whole frames fully in the ring; -1 covers the k-shift spill word.
     uint32_t frames = avail ? (avail - 1u) / ADAT_RX_FRAME_WORDS : 0;
-    if (frames < ADAT_INPUT_MIN_BLOCK) return 0;   // batch (see MIN_BLOCK)
-    if (frames > 192u) frames = 192u;              // pipeline block capacity
+    // Batch per the latency option, at most one block per call; see
+    // producer_block_bounds().
+    uint32_t min_frames, max_frames = producer_block_bounds(&min_frames);
+    if (max_frames == 0 || frames < min_frames) return 0;
+    if (frames > max_frames) frames = max_frames;
 
     float *dst[8] = { buf_l, buf_r,
                       buf_in_ext[0], buf_in_ext[1], buf_in_ext[2],
@@ -671,11 +689,10 @@ void adat_input_update_clock_servo(void) {
     // deferred rate change): slewing every output clock to the wire rate
     // early would be muted and slot-aligned, but pointless churn.
     if (adat_rx_detected_rate != audio_state.freq) return;
-    if (++adat_rx_servo_skip < ADAT_RX_SERVO_INTERVAL) return;
-    adat_rx_servo_skip = 0;
+    if (!input_servo_tick_due(&adat_rx_servo_last_us)) return;
 
     float actual = long_valid ? meas_hz_long : meas_hz_smooth;
-    input_servo_apply(actual);
+    input_servo_apply(actual, 0);
 }
 
 bool adat_input_check_rate_change(void) {
@@ -712,14 +729,12 @@ void adat_input_on_rate_change(uint32_t freq) {
     // divider is already nominal for it; nothing to retune.
 }
 
-uint32_t adat_input_current_tx_divider(void) {
-    return (adat_clock_mode == ADAT_CLOCK_MODE_SLAVE &&
-            adat_rx_state == ADAT_INPUT_LOCKED)
-               ? input_servo_current_divider() : 0;
-}
-
 AdatInputState adat_input_get_state(void) {
     return adat_rx_state;
+}
+
+bool adat_input_is_running(void) {
+    return adat_rx_running;
 }
 
 uint32_t adat_input_get_detected_rate(void) {

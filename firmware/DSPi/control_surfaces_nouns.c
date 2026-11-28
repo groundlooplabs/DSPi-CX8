@@ -15,6 +15,7 @@
  */
 
 #include "control_surfaces.h"
+#include "control_surfaces_display.h"
 #include "config.h"
 #include "vendor_commands.h"
 #include "usb_audio.h"
@@ -24,10 +25,15 @@
 #include "lg_sound_sync.h"
 #include "siggen.h"
 #include "crossover.h"
+#include "audio_pipeline.h"
 #include "dsp_pipeline.h"
 #include "psybass.h"
+#include "subharm.h"
+#include "tube.h"
+#include "limiter.h"
 #include "upmix.h"
 #include "loudness.h"
+#include "output_latency.h"
 #if PICO_RP2350
 #include "adat_output.h"
 #endif
@@ -96,6 +102,17 @@ extern volatile bool sync_started;
 // Loudness intensity accepts up to 200 % over the wire, but the int16 8.8
 // value fields top out at 127.99, so the front-panel span stops there.
 #define CS_LOUDNESS_INTENSITY_MAX  127.0f
+
+// Same 8.8 ceiling caps the subharm selectivity hold: the command accepts up
+// to SUBHARM_HOLD_MAX (400 ms), the front panel reaches 127 ms.
+#define CS_SUBHARM_HOLD_MAX_MS     127.0f
+
+// Gain-reduction meter span.  The limiter reports up to 120 dB; past the
+// deepest threshold the reading no longer tells a listener anything new.
+#define CS_LIMITER_GR_MAX_DB       30.0f
+
+// Latency enum value v is option ID v + 1; the IDs are dense from 1.
+#define CS_LATENCY_COUNT  OUTPUT_LATENCY_8MS
 
 // Q(8.8) helper for table literals; rounds to nearest (a plain cast would
 // truncate, encoding Q 0.1 as 25 instead of the documented 26).  Must stay a
@@ -219,17 +236,112 @@ const CsNounDesc cs_noun_table[CS_NOUN_COUNT] = {
     [CS_NOUN_PSYBASS_ORIGINAL] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(PSYBASS_ORIGINAL_MIN), Q8(PSYBASS_ORIGINAL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM]         = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_LOW]     = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_LEVEL_MIN), Q8(SUBHARM_LEVEL_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_HIGH]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_LEVEL_MIN), Q8(SUBHARM_LEVEL_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_BOOST]   = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_BOOST_MIN), Q8(SUBHARM_BOOST_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_TOP]     = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_LEVEL_MIN), Q8(SUBHARM_LEVEL_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_SELECT]  = { CS_KIND_ENUM, SUBHARM_SELECT_MODE_MAX + 1,
+                                  CS_ENUM_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_DEPTH]   = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_DEPTH_MIN), Q8(SUBHARM_DEPTH_MAX),
+                                  CS_UNIT_PERCENT, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_HOLD]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_HOLD_MIN), Q8(CS_SUBHARM_HOLD_MAX_MS),
+                                  CS_UNIT_MS, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_CEILING] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(SUBHARM_CEILING_MIN), Q8(SUBHARM_CEILING_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_LINK]    = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_SUBHARM_SOLO]    = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_OUTPUT_DELAY]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   0, CS_DELAY_MAX_MS_Q8, CS_UNIT_MS,
                                   CS_TARGET_OUTPUT_CH, NUM_OUTPUT_CHANNELS, 0 },
     [CS_NOUN_PRESET_RELOAD]   = { CS_KIND_BOOL, 0, CS_ACT_BIT(CS_ACT_TRIGGER), 0, 0,
                                   CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_PRESET_SAVE]     = { CS_KIND_BOOL, 0, CS_ACT_BIT(CS_ACT_TRIGGER), 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_OUTPUT_LATENCY]  = { CS_KIND_ENUM, CS_LATENCY_COUNT, CS_ENUM_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, CS_NDF_DEFERRED },
     [CS_NOUN_LOUDNESS_SPL]    = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_REF_SPL_MIN), Q8(LOUDNESS_REF_SPL_MAX),
                                   CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
     [CS_NOUN_LOUDNESS_INTENSITY] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
                                   Q8(LOUDNESS_INTENSITY_MIN), Q8(CS_LOUDNESS_INTENSITY_MAX),
                                   CS_UNIT_PERCENT, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_INPUT_LEVEL_MAX] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RO,
+                                  Q8(-60), 0, CS_UNIT_DB,
+                                  CS_TARGET_NONE, 0, 0 },
+    // SET fires macro `value`; IND_EQUALS lights while it runs.  Stepping
+    // through macros would fire them while browsing, so INC/DEC stay out.
+    [CS_NOUN_MACRO]           = { CS_KIND_ENUM, CS_MAX_MACROS,
+                                  CS_ACT_BIT(CS_ACT_SET) | CS_ACT_BIT(CS_ACT_IND_EQUALS),
+                                  0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_CPU_LOAD]        = { CS_KIND_CONTINUOUS, 0, CS_CONT_RO,
+                                  0, Q8(100), CS_UNIT_PERCENT,
+                                  CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_DISPLAY_PAGE]    = { CS_KIND_ENUM, CS_MAX_DISPLAY_PAGES,
+                                  CS_ENUM_RW, 0, 0, CS_UNIT_NONE,
+                                  CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_DISPLAY_EDIT]    = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    // Virtual: the engine resolves the shown page at event time; scalar
+    // fields must be zero (enforced in cs_validate / cs_validate_ir_cmd).
+    [CS_NOUN_PAGE_VALUE]      = { CS_KIND_ENUM, 1,
+                                  CS_ACT_BIT(CS_ACT_STEP) | CS_ACT_BIT(CS_ACT_INC) |
+                                  CS_ACT_BIT(CS_ACT_DEC) | CS_ACT_BIT(CS_ACT_TOGGLE),
+                                  0, 0, CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    // Aux outputs (caps v18): target = the binding slot holding the
+    // CS_TYPE_AUX_* component (AUX_LEVEL needs the PWM kind).
+    [CS_NOUN_AUX]             = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_AUX, CS_MAX_BINDINGS, 0 },
+    [CS_NOUN_AUX_LEVEL]       = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  0, Q8(100), CS_UNIT_PERCENT,
+                                  CS_TARGET_AUX, CS_MAX_BINDINGS, 0 },
+    // Tube preamp (caps v19).  Untargeted: one global config with its own
+    // output mask, as for psybass and subharm.
+    [CS_NOUN_TUBE]            = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TUBE_DRIVE]      = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(TUBE_DRIVE_MIN), Q8(TUBE_DRIVE_MAX),
+                                  CS_UNIT_DB, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TUBE_TYPE]       = { CS_KIND_ENUM, TUBE_TYPE_MAX + 1,
+                                  CS_ENUM_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_NONE, 0, 0 },
+    [CS_NOUN_TUBE_MIX]        = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(TUBE_MIX_MIN), Q8(TUBE_MIX_MAX),
+                                  CS_UNIT_PERCENT, CS_TARGET_NONE, 0, 0 },
+    // Output limiter (caps v20).  A write to one member of a link group
+    // gangs the whole group inside limiter_set_param(), as a host SET does.
+    [CS_NOUN_LIMITER]         = { CS_KIND_BOOL, 0, CS_BOOL_RW, 0, 0,
+                                  CS_UNIT_NONE, CS_TARGET_OUTPUT_CH,
+                                  NUM_OUTPUT_CHANNELS, 0 },
+    [CS_NOUN_LIMITER_THRESHOLD] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  Q8(LIMITER_THRESHOLD_MIN), Q8(LIMITER_THRESHOLD_MAX),
+                                  CS_UNIT_DB, CS_TARGET_OUTPUT_CH,
+                                  NUM_OUTPUT_CHANNELS, 0 },
+    [CS_NOUN_LIMITER_RELEASE] = { CS_KIND_CONTINUOUS, 0, CS_CONT_RW,
+                                  (int16_t)LIMITER_RELEASE_MIN, (int16_t)LIMITER_RELEASE_MAX,
+                                  CS_UNIT_MS_LOG, CS_TARGET_OUTPUT_CH,
+                                  NUM_OUTPUT_CHANNELS, 0 },
+    [CS_NOUN_LIMITER_LINK]    = { CS_KIND_ENUM, LIMITER_LINK_GROUP_MAX + 1, CS_ENUM_RW,
+                                  0, 0, CS_UNIT_NONE, CS_TARGET_OUTPUT_CH,
+                                  NUM_OUTPUT_CHANNELS, 0 },
+    [CS_NOUN_LIMITER_GR]      = { CS_KIND_CONTINUOUS, 0, CS_CONT_RO,
+                                  0, Q8(CS_LIMITER_GR_MAX_DB), CS_UNIT_DB,
+                                  CS_TARGET_OUTPUT_CH, NUM_OUTPUT_CHANNELS, 0 },
 };
 
 // ---------------------------------------------------------------------------
@@ -325,6 +437,21 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
             float db = 20.0f * log10f((float)pk * (1.0f / 32767.0f));
             return (db < -60.0f) ? -60.0f : db;
         }
+        case CS_NOUN_INPUT_LEVEL_MAX: {
+            // peaks[] freezes at its last value when block delivery stops
+            // (nothing clears it), so a dead source must read as silence or
+            // an amp-trigger LED would latch on forever.
+            if (!pipeline_producer_is_streaming()) return -60.0f;
+            // Inputs occupy peaks[0..n); inactive channels read 0, so the
+            // max over the active count is the live signal-presence level.
+            uint16_t pk = 0;
+            uint8_t n = active_input_channel_count();
+            for (uint8_t ch = 0; ch < n; ch++)
+                if (global_status.peaks[ch] > pk) pk = global_status.peaks[ch];
+            if (pk == 0) return -60.0f;
+            float db = 20.0f * log10f((float)pk * (1.0f / 32767.0f));
+            return (db < -60.0f) ? -60.0f : db;
+        }
         case CS_NOUN_SPDIF_LOCK:
             return (spdif_input_get_state() == SPDIF_INPUT_LOCKED) ? 1.0f : 0.0f;
         case CS_NOUN_SAMPLE_RATE:
@@ -374,12 +501,47 @@ float cs_noun_get(uint8_t noun, uint8_t target, uint8_t index) {
         case CS_NOUN_PSYBASS_DRIVE:     return psybass_config.drive_db;
         case CS_NOUN_PSYBASS_CHARACTER: return psybass_config.character_pct;
         case CS_NOUN_PSYBASS_ORIGINAL:  return psybass_config.original_db;
+        case CS_NOUN_SUBHARM:           return subharm_config.enabled ? 1.0f : 0.0f;
+        case CS_NOUN_SUBHARM_LOW:       return subharm_config.low_db;
+        case CS_NOUN_SUBHARM_HIGH:      return subharm_config.high_db;
+        case CS_NOUN_SUBHARM_BOOST:     return subharm_config.boost_db;
+        case CS_NOUN_SUBHARM_TOP:       return subharm_config.top_db;
+        case CS_NOUN_SUBHARM_SELECT:    return (float)subharm_config.select_mode;
+        case CS_NOUN_SUBHARM_DEPTH:     return subharm_config.select_depth;
+        case CS_NOUN_SUBHARM_HOLD:      return subharm_config.select_hold_ms;
+        case CS_NOUN_SUBHARM_CEILING:   return subharm_config.ceiling_db;
+        case CS_NOUN_SUBHARM_LINK:      return subharm_config.link_pairs ? 1.0f : 0.0f;
+        case CS_NOUN_SUBHARM_SOLO:      return subharm_config.solo ? 1.0f : 0.0f;
         case CS_NOUN_OUTPUT_DELAY:      return matrix_mixer.outputs[target].delay_ms;
         case CS_NOUN_PRESET_RELOAD:     return 0.0f;
+        case CS_NOUN_PRESET_SAVE:       return 0.0f;
+        // The request, not the option in force: USB runs a stream-only
+        // request as 2 ms, and reading that back would fight the step.
+        case CS_NOUN_OUTPUT_LATENCY:    return (float)(output_latency_requested() - 1);
         // Both read live: the SET handler stores the value immediately and
         // only the table rebuild is deferred to the main loop.
         case CS_NOUN_LOUDNESS_SPL:       return loudness_ref_spl;
         case CS_NOUN_LOUDNESS_INTENSITY: return loudness_intensity_pct;
+        // 255 while idle so an IND_EQUALS comparand never matches.
+        case CS_NOUN_MACRO:              return (float)cs_macro_running_index();
+        case CS_NOUN_CPU_LOAD:           return (float)global_status.cpu0_load;
+        // 255 with no shown page, same never-matches convention.
+        case CS_NOUN_DISPLAY_PAGE:       return (float)cs_display_current_page();
+        case CS_NOUN_DISPLAY_EDIT:       return cs_display_edit_armed() ? 1.0f : 0.0f;
+        case CS_NOUN_AUX:                return control_surfaces_aux_state(target) ? 1.0f : 0.0f;
+        case CS_NOUN_AUX_LEVEL:          return (float)control_surfaces_aux_level(target) / 256.0f;
+        case CS_NOUN_TUBE:               return tube_config.enabled ? 1.0f : 0.0f;
+        case CS_NOUN_TUBE_DRIVE:         return tube_config.drive_db;
+        case CS_NOUN_TUBE_TYPE:          return (float)tube_config.tube_type;
+        case CS_NOUN_TUBE_MIX:           return tube_config.mix_pct;
+        case CS_NOUN_LIMITER:            return limiter_config[target].enabled ? 1.0f : 0.0f;
+        case CS_NOUN_LIMITER_THRESHOLD:  return limiter_config[target].threshold_db;
+        case CS_NOUN_LIMITER_RELEASE:    return limiter_config[target].release_ms;
+        case CS_NOUN_LIMITER_LINK:       return (float)limiter_config[target].link_group;
+        case CS_NOUN_LIMITER_GR: {
+            float gr = (float)limiter_meter_centidb(target) * 0.01f;
+            return (gr > CS_LIMITER_GR_MAX_DB) ? CS_LIMITER_GR_MAX_DB : gr;
+        }
         default: return 0.0f;
     }
 }
@@ -435,6 +597,64 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
                                     0, 0, (const uint8_t *)&f, sizeof(f));
             break;
         }
+        case CS_NOUN_SUBHARM_LOW:
+        case CS_NOUN_SUBHARM_HIGH:
+        case CS_NOUN_SUBHARM_BOOST:
+        case CS_NOUN_SUBHARM_TOP:
+        case CS_NOUN_SUBHARM_DEPTH:
+        case CS_NOUN_SUBHARM_HOLD:
+        case CS_NOUN_SUBHARM_CEILING: {
+            // Per-parameter float SETs, indexed from LOW.  The 0 hole is
+            // CS_NOUN_SUBHARM_SELECT, a one-byte enum handled in the default arm.
+            static const uint8_t subharm_req[] = {
+                REQ_SET_SUBHARM_LOW, REQ_SET_SUBHARM_HIGH, REQ_SET_SUBHARM_BOOST,
+                REQ_SET_SUBHARM_TOP, 0, REQ_SET_SUBHARM_DEPTH,
+                REQ_SET_SUBHARM_HOLD, REQ_SET_SUBHARM_CEILING,
+            };
+            float f = value;
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO,
+                                    subharm_req[noun - CS_NOUN_SUBHARM_LOW],
+                                    0, 0, (const uint8_t *)&f, sizeof(f));
+            break;
+        }
+        case CS_NOUN_TUBE:
+        case CS_NOUN_TUBE_DRIVE:
+        case CS_NOUN_TUBE_TYPE:
+        case CS_NOUN_TUBE_MIX: {
+            // One indexed command, index in wValue.  The payload is a float32
+            // for every parameter, so the enable and the type must NOT fall
+            // through to the one-byte default arm below.
+            static const uint8_t tube_param[] = {
+                TUBE_PARAM_ENABLED, TUBE_PARAM_DRIVE_DB,
+                TUBE_PARAM_TUBE_TYPE, TUBE_PARAM_MIX_PCT,
+            };
+            float f = (noun == CS_NOUN_TUBE) ? ((value != 0.0f) ? 1.0f : 0.0f)
+                    : (noun == CS_NOUN_TUBE_TYPE) ? (float)(uint8_t)value
+                                                  : value;
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO, REQ_SET_TUBE_PARAM,
+                                    tube_param[noun - CS_NOUN_TUBE], 0,
+                                    (const uint8_t *)&f, sizeof(f));
+            break;
+        }
+        case CS_NOUN_LIMITER:
+        case CS_NOUN_LIMITER_THRESHOLD:
+        case CS_NOUN_LIMITER_RELEASE:
+        case CS_NOUN_LIMITER_LINK: {
+            // One opcode, wValue = (output << 8) | index, float32 payload for
+            // every parameter; the bool and enum must not reach the byte arm.
+            static const uint8_t limiter_param[] = {
+                LIMITER_PARAM_ENABLED, LIMITER_PARAM_THRESHOLD_DB,
+                LIMITER_PARAM_RELEASE_MS, LIMITER_PARAM_LINK_GROUP,
+            };
+            float f = (noun == CS_NOUN_LIMITER) ? ((value >= 0.5f) ? 1.0f : 0.0f)
+                    : (noun == CS_NOUN_LIMITER_LINK) ? (float)(uint8_t)value
+                                                     : value;
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO, REQ_LIMITER,
+                                    (uint16_t)((target << 8) |
+                                               limiter_param[noun - CS_NOUN_LIMITER]),
+                                    0, (const uint8_t *)&f, sizeof(f));
+            break;
+        }
 #if PICO_RP2350
         case CS_NOUN_UPMIX:
         case CS_NOUN_UPMIX_CENTER_MODE:
@@ -465,6 +685,19 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             r = vendor_dispatch_get(CTRL_SOURCE_GPIO, REQ_PRESET_LOAD,
                                     (uint16_t)preset_get_active(), 0, 1, &rd, &rl);
             break;
+        case CS_NOUN_PRESET_SAVE:
+            // Same deferred save a host issues; device-global state (output
+            // config in independent mode, CS bindings) keeps its own save path.
+            r = vendor_dispatch_get(CTRL_SOURCE_GPIO, REQ_PRESET_SAVE,
+                                    (uint16_t)preset_get_active(), 0, 1, &rd, &rl);
+            break;
+        case CS_NOUN_OUTPUT_LATENCY: {
+            // Deferred to the main loop, which writes flash and restarts every
+            // output together at the new target.
+            uint8_t id = (uint8_t)((int)value + 1);
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO, REQ_OUTPUT_LATENCY, 0, 0, &id, 1);
+            break;
+        }
         case CS_NOUN_PRESET:
             // Same deferred, pipeline-safe path a host load takes.
             r = vendor_dispatch_get(CTRL_SOURCE_GPIO, REQ_PRESET_LOAD,
@@ -493,6 +726,21 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
                                     (value >= 0.5f) ? SIGGEN_CTL_START : SIGGEN_CTL_STOP,
                                     0, 1, &rd, &rl);
             break;
+        case CS_NOUN_MACRO:
+            // Direct call, not a vendor command: the sequencer itself then
+            // dispatches every step through the shared command surface.
+            (void)control_surfaces_macro_fire((uint8_t)value);
+            return true;
+        case CS_NOUN_DISPLAY_PAGE:
+            cs_display_select_page((uint8_t)value);
+            return true;
+        case CS_NOUN_DISPLAY_EDIT:
+            cs_display_set_edit(value >= 0.5f);
+            return true;
+        case CS_NOUN_PAGE_VALUE:
+            // Never dispatched directly; the engine routes it at the event
+            // sources.  A stray dispatch is a safe no-op.
+            return true;
         case CS_NOUN_DAC_MUTE_TEST:
             r = vendor_dispatch_get(CTRL_SOURCE_GPIO, REQ_TEST_DAC_HW_MUTE,
                                     0, 0, 1, &rd, &rl);
@@ -503,6 +751,20 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
             uint8_t req = (noun == CS_NOUN_OUTPUT_MUTE) ? REQ_SET_OUTPUT_MUTE
                                                         : REQ_SET_OUTPUT_ENABLE;
             r = vendor_dispatch_set(CTRL_SOURCE_GPIO, req, target, 0, &v, 1);
+            break;
+        }
+        case CS_NOUN_AUX: {
+            // Runtime-only values, but still routed through the command
+            // surface so the host sees a GPIO-tagged NOTIFY_EVT_CS_AUX.
+            uint8_t v = (value >= 0.5f) ? 1 : 0;
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO, REQ_SET_CS_AUX_STATE, target, 0, &v, 1);
+            break;
+        }
+        case CS_NOUN_AUX_LEVEL: {
+            float q = value * 256.0f + 0.5f;
+            uint16_t lv = (q <= 0.0f) ? 0 : (q >= 25600.0f) ? 25600 : (uint16_t)q;
+            uint8_t v[2] = { (uint8_t)(lv & 0xFF), (uint8_t)(lv >> 8) };
+            r = vendor_dispatch_set(CTRL_SOURCE_GPIO, REQ_SET_CS_AUX_LEVEL, target, 0, v, 2);
             break;
         }
         default: {
@@ -522,6 +784,10 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
                 case CS_NOUN_LEVELLER_SPEED:   req = REQ_SET_LEVELLER_SPEED;     break;
                 case CS_NOUN_LEVELLER_LOOKAHEAD: req = REQ_SET_LEVELLER_LOOKAHEAD; break;
                 case CS_NOUN_PSYBASS:          req = REQ_SET_PSYBASS;            break;
+                case CS_NOUN_SUBHARM:          req = REQ_SET_SUBHARM;            break;
+                case CS_NOUN_SUBHARM_SELECT:   req = REQ_SET_SUBHARM_SELECT;     break;
+                case CS_NOUN_SUBHARM_LINK:     req = REQ_SET_SUBHARM_LINK;       break;
+                case CS_NOUN_SUBHARM_SOLO:     req = REQ_SET_SUBHARM_SOLO;       break;
                 default:                       return true;   // read-only noun
             }
             r = vendor_dispatch_set(CTRL_SOURCE_GPIO, req, 0, 0, &v, 1);
@@ -535,35 +801,54 @@ bool cs_noun_dispatch(uint8_t noun, uint8_t target, uint8_t index, float value) 
 // Target validation
 // ---------------------------------------------------------------------------
 
-uint8_t cs_noun_validate_target(const CsBinding *b) {
-    const CsNounDesc *nd = &cs_noun_table[b->noun];
+// One resolved channel (+ band for DSP_BAND nouns); the per-member check
+// behind grouped bindings and the core of the single-target check below.
+uint8_t cs_noun_validate_target_ch(uint8_t noun, uint8_t ch, uint8_t index) {
+    const CsNounDesc *nd = &cs_noun_table[noun];
     switch (nd->target_kind) {
-        case CS_TARGET_NONE:
-            // Strict: untargeted nouns must carry zeros so a host bug is
-            // caught at bind time, not silently ignored.
-            if (b->target != 0 || b->index != 0) return CS_STATUS_INVALID_TARGET;
-            return PIN_CONFIG_SUCCESS;
         case CS_TARGET_INPUT_CH:
         case CS_TARGET_OUTPUT_CH:
         case CS_TARGET_DSP_CH:
-            if (b->target >= nd->target_count || b->index != 0)
+            if (ch >= nd->target_count || index != 0)
                 return CS_STATUS_INVALID_TARGET;
             return PIN_CONFIG_SUCCESS;
+        case CS_TARGET_AUX: {
+            // Strict: the slot must hold an aux output now (aux slots load
+            // first at boot), and the level noun needs the PWM kind.
+            if (ch >= nd->target_count || index != 0)
+                return CS_STATUS_INVALID_TARGET;
+            uint8_t t = control_surfaces_slot_type(ch);
+            bool ok = (noun == CS_NOUN_AUX_LEVEL)
+                    ? (t == CS_TYPE_AUX_PWM)
+                    : (t == CS_TYPE_AUX_OUT || t == CS_TYPE_AUX_PWM);
+            return ok ? PIN_CONFIG_SUCCESS : CS_STATUS_INVALID_AUX;
+        }
         case CS_TARGET_DSP_BAND: {
-            if (b->target >= nd->target_count) return CS_STATUS_INVALID_TARGET;
-            bool peq = (b->index < channel_band_counts[b->target]);
+            if (ch >= nd->target_count) return CS_STATUS_INVALID_TARGET;
+            bool peq = (index < channel_band_counts[ch]);
             // Crossover bands exist on output channels only; the EQ handler
             // rejects them on inputs, so reject at bind time too.
-            bool xover = (b->index >= XOVER_BAND_BASE &&
-                          b->index < XOVER_BAND_BASE + MAX_XOVER_BANDS &&
-                          b->target >= CH_OUT_1);
+            bool xover = (index >= XOVER_BAND_BASE &&
+                          index < XOVER_BAND_BASE + MAX_XOVER_BANDS &&
+                          ch >= CH_OUT_1);
             // Gain/Q/type only exist on PEQ bands; frequency and bypass also
             // apply to the crossover bands (a sub-crossover knob).
-            if (b->noun == CS_NOUN_FILTER_FREQ || b->noun == CS_NOUN_FILTER_BYPASS)
+            if (noun == CS_NOUN_FILTER_FREQ || noun == CS_NOUN_FILTER_BYPASS)
                 return (peq || xover) ? PIN_CONFIG_SUCCESS : CS_STATUS_INVALID_TARGET;
             return peq ? PIN_CONFIG_SUCCESS : CS_STATUS_INVALID_TARGET;
         }
         default:
             return CS_STATUS_INVALID_TARGET;
     }
+}
+
+uint8_t cs_noun_validate_target(const CsBinding *b) {
+    const CsNounDesc *nd = &cs_noun_table[b->noun];
+    if (nd->target_kind == CS_TARGET_NONE) {
+        // Strict: untargeted nouns must carry zeros so a host bug is
+        // caught at bind time, not silently ignored.
+        if (b->target != 0 || b->index != 0) return CS_STATUS_INVALID_TARGET;
+        return PIN_CONFIG_SUCCESS;
+    }
+    return cs_noun_validate_target_ch(b->noun, b->target, b->index);
 }

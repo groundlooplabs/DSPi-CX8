@@ -16,7 +16,6 @@ extern volatile uint32_t pdm_ring_overruns;   // Core 0 couldn't push (ring full
 extern volatile uint32_t pdm_ring_underruns;  // Core 1 needed sample but ring empty
 extern volatile uint32_t pdm_dma_overruns;    // Core 1 write caught up to DMA read
 extern volatile uint32_t pdm_dma_underruns;   // Core 1 write fell behind DMA read
-extern volatile uint32_t spdif_overruns;      // USB callback couldn't get buffer (pool full)
 extern volatile uint32_t spdif_underruns;     // USB packet gap > 2ms (consumer likely starved)
 extern volatile uint32_t usb_audio_packets;   // Debug: count of USB audio packets received
 extern volatile uint32_t usb_audio_alt_set;   // Debug: last alt setting selected
@@ -32,6 +31,9 @@ extern volatile uint32_t nominal_feedback_10_14;
 
 #define ENABLE_SUB 1
 
+#ifdef DSPI_PLATFORM_PINS
+#include "platform_pins.h"      // the platform's default pins in place of the blocks marked below
+#else
 // S/PDIF Output Pins
 #undef PICO_AUDIO_SPDIF_PIN
 #define PICO_AUDIO_SPDIF_PIN   6    // S/PDIF 1 (Out 1-2)
@@ -50,6 +52,7 @@ extern volatile uint32_t nominal_feedback_10_14;
 #if PICO_RP2350
 #define PICO_ADAT_PIN          12
 #endif
+#endif  // !DSPI_PLATFORM_PINS
 
 // Legacy aliases
 #define PICO_AUDIO_SPDIF_SUB_PIN PICO_PDM_PIN
@@ -58,7 +61,10 @@ extern volatile uint32_t nominal_feedback_10_14;
 // from float precision noise when 0 dBFS signals pass through biquad filters.
 // +0.01 dB headroom: catches audible clipping, ignores float rounding artifacts.
 #define CLIP_THRESH_F   1.001f              // RP2350 float path
-#define CLIP_THRESH_Q28 ((1 << 28) + 268)   // RP2040 Q28 path (~0.001 in Q28)
+// RP2040 samples reach full scale at 2^29 (Q28 value 2.0), not 1 << 28.
+// See "RP2040 Sample Scale" in current_architecture.md.
+#define SAMPLE_FULL_SCALE_Q28 (1 << 29)
+#define CLIP_THRESH_Q28 (SAMPLE_FULL_SCALE_Q28 + SAMPLE_FULL_SCALE_Q28 / 1000)
 
 #define FILTER_SHIFT 28
 
@@ -68,7 +74,7 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define PDM_DMA_RING_BITS 13      // log2(2048 * 4 bytes) = 13
 #define PDM_PIO pio1
 #define PDM_SM 0
-#define PDM_CLIP_THRESH 29500  // ~90% modulation (was 26214 / 80%)
+#define PDM_FULL_SCALE 29500   // 0 dBFS lands here: ~90% modulation, the stable ceiling
 
 // PDM Sigma-Delta Tuning
 // Dither mask: controls TPDF amplitude. Start small (0x1FF), increase if idle tones persist
@@ -80,10 +86,17 @@ extern volatile uint32_t nominal_feedback_10_14;
 // PDM Soft Start/Stop
 #define PDM_FADE_IN_SHIFT   10                        // 2^10 = 1024 samples
 #define PDM_FADE_IN_SAMPLES (1u << PDM_FADE_IN_SHIFT) // ~21ms at 48kHz
+#define PDM_HOLD_TIMEOUT_US 100000u   // pdm_hold_hw: covers the fade-out at 44.1 kHz with margin
 
 // SPDIF Buffer Configuration
-#define AUDIO_BUFFER_COUNT    8   // Producer buffers per SPDIF instance
-#define SPDIF_CONSUMER_BUFFER_COUNT 16  // Consumer buffers per SPDIF instance (DMA side)
+// Slot ring fill scale in 48-frame buckets (16 = 768 frames): the unit of
+// REQ_GET_BUFFER_STATS and of the clock servos' fill error and gains. The rings
+// themselves track fill to the frame; buckets survive for wire compatibility.
+#define SPDIF_CONSUMER_BUFFER_COUNT 16
+#define SLOT_FILL_FRAMES_PER_BUCKET 48u
+
+// Pipeline block buffers. The steady-state ring fill and the block size producers
+// deliver come from the selected output latency option (output_latency.h).
 #define AUDIO_BUFFER_SAMPLES  192
 
 // DELAY CONFIGURATION
@@ -98,12 +111,10 @@ extern volatile uint32_t nominal_feedback_10_14;
 #endif
 #define MAX_DELAY_MASK    (MAX_DELAY_SAMPLES - 1)
 
-// Latency alignment (in samples - automatically adapts to sample rate)
-// SPDIF path: watermark = AUDIO_BUFFER_COUNT/2 buffers
-// PDM path: DMA buffer = PDM_DMA_BUFFER_SIZE/8 PCM samples
-#define SPDIF_BUFFER_SAMPLES  384  // Consumer path depth at 50% fill (16 buffers * 48 samples * 50%)
+// Sub alignment: the PDM sub is delayed by the ring fill target minus this.
+// Known defect: PDM's real latency is not its DMA ring size, so the offset is
+// miscalibrated; see current_architecture.md PDM "Known alignment defect".
 #define PDM_BUFFER_SAMPLES    (PDM_DMA_BUFFER_SIZE / 8)                           // 256
-#define SUB_ALIGN_SAMPLES     (SPDIF_BUFFER_SAMPLES - PDM_BUFFER_SAMPLES)         // 128
 
 // ----------------------------------------------------------------------------
 // VENDOR INTERFACE CONFIGURATION (WinUSB / WCID)
@@ -128,6 +139,87 @@ extern volatile uint32_t nominal_feedback_10_14;
 // tud_vendor_control_xfer_cb in vendor_commands.c.
 #define MS_VENDOR_CODE      0x01
 
+// Control Surfaces auxiliary outputs (caps v18); see control_surfaces.h and
+// Documentation/Features/control_surfaces_aux_spec.md.  wValue is the binding
+// slot holding the aux component.  0x01 is MS_VENDOR_CODE above, intercepted
+// in tud_vendor_control_xfer_cb before the application dispatcher sees it;
+// 0x00 and 0x02 stay unallocated; 0x03 is REQ_OUTPUT_LATENCY.
+#define REQ_SET_CS_AUX_STATE        0x04  // wValue = slot, 1 byte 0/1; immediate, runtime
+                                          // only; STALL unless the slot is an aux output
+#define REQ_GET_CS_AUX_STATE        0x05  // wValue = slot: 1 byte (STALL if not an aux);
+                                          // wValue = 0xFFFF: 48 bytes {state[16],
+                                          // level_q8[16] LE}, zeros on non-aux slots
+#define REQ_SET_CS_AUX_LEVEL        0x06  // wValue = slot, 2 bytes 8.8 percent LE, clamped
+                                          // to 100 %; STALL unless a CS_TYPE_AUX_PWM slot
+#define REQ_GET_CS_AUX_LEVEL        0x07  // wValue = slot; 2 bytes 8.8 percent LE (0 on
+                                          // AUX_OUT; STALL if not an aux)
+
+// Spectrum analyser (RTA / FFT).  Documentation/Features/spectrum_analyser_spec.md
+#define REQ_RTA_SET_CONFIG          0x08  // 12-byte RtaConfig; STALL on invalid
+#define REQ_RTA_GET_CONFIG          0x09  // returns RtaConfig (12 B)
+#define REQ_RTA_GET_CAPS            0x0A  // wValue 0 = RtaCaps (16 B); 1.. = band centre chunks
+#define REQ_RTA_GET_BANDS           0x0B  // wValue = channel; returns RtaBandFrame (82 B)
+#define REQ_RTA_GET_BINS            0x0C  // wValue = byte offset into the bin frame
+#define REQ_RTA_GET_STATUS          0x0D  // returns RtaStatus (24 B)
+#define REQ_RTA_CONTROL             0x0E  // wValue = RTA_CTL_*; returns 1 byte
+#define REQ_RTA_GET_BANDS_ALL       0x0F  // USB only: every live channel's RtaBandFrame
+
+// Control Surfaces target groups and macros (caps v9); see control_surfaces.h
+// and Documentation/Features/control_surfaces_groups_macros_spec.md.  0x10-0x1F
+// and 0x2C-0x2F hold the subharmonic synthesizer (below).
+#define REQ_SET_CS_GROUP            0x20  // wValue = group (0-7), payload = 40-byte CsGroup;
+                                          // all-zero record clears the slot
+#define REQ_GET_CS_GROUP            0x21  // wValue = group (0-7); returns 40-byte CsGroup
+#define REQ_SET_CS_MACRO            0x22  // wValue = macro (0-7), payload = 36-byte
+                                          // CsMacroHeaderWire (name + step_count)
+#define REQ_GET_CS_MACRO            0x23  // wValue = macro (0-7); returns 132-byte CsMacro
+#define REQ_SET_CS_MACRO_STEP       0x24  // wValue = (step << 8) | macro, payload = 12-byte
+                                          // CsMacroStep; all-zero record clears the step
+#define REQ_CS_MACRO_FIRE           0x25  // GET; wValue = macro fires it, 0xFFFF cancels the
+                                          // running one; returns 1 status byte
+#define REQ_GET_CS_EXT_STATUS       0x26  // returns 24-byte CsExtStatusPacket
+
+// Control Surfaces I2C display (caps v10); see control_surfaces.h and
+// Documentation/Features/control_surfaces_display_spec.md section 2.4.
+#define REQ_SET_CS_DISPLAY_CFG      0x27  // payload = 12-byte CsDisplayCfg
+#define REQ_GET_CS_DISPLAY_CFG      0x28  // returns 16 bytes: {max_pages,
+                                          // model_count, reserved[2]} + CsDisplayCfg
+#define REQ_SET_CS_DISPLAY_PAGE     0x29  // wValue = page (0-15), payload = 4-byte
+                                          // CsDisplayPage; all-zero record clears it
+#define REQ_GET_CS_DISPLAY_PAGE     0x2A  // wValue = page (0-15); returns 4-byte
+                                          // CsDisplayPage
+#define REQ_GET_CS_DISPLAY_STATUS   0x2B  // returns 8-byte CsDisplayStatus
+
+// Subharmonic synthesizer (dbx-style octave divider; subharm.h).  First
+// application block allocated inside 0x00-0x1F.
+#define REQ_SET_SUBHARM             0x10  // 1 byte 0/1
+#define REQ_GET_SUBHARM             0x11
+#define REQ_SET_SUBHARM_LOW         0x12  // float dB, 24-36 Hz band level
+#define REQ_GET_SUBHARM_LOW         0x13
+#define REQ_SET_SUBHARM_HIGH        0x14  // float dB, 36-56 Hz band level
+#define REQ_GET_SUBHARM_HIGH        0x15
+#define REQ_SET_SUBHARM_BOOST       0x16  // float dB, LF boost bell
+#define REQ_GET_SUBHARM_BOOST       0x17
+#define REQ_SET_SUBHARM_MASK        0x18  // uint16 LE output mask
+#define REQ_GET_SUBHARM_MASK        0x19
+#define REQ_GET_SUBHARM_HEADROOM    0x1A  // float dB: preamp headroom to free
+// The block continues in the free ranges 0x1B-0x1F, 0x2C-0x2F and 0xA9-0xAE.
+#define REQ_SET_SUBHARM_TOP         0x1B  // float dB, 56-80 Hz band level
+#define REQ_GET_SUBHARM_TOP         0x1C
+#define REQ_SET_SUBHARM_SELECT      0x1D  // 1 byte SUBHARM_SELECT_* mode
+#define REQ_GET_SUBHARM_SELECT      0x1E
+#define REQ_GET_SUBHARM_METER       0x1F  // NUM_OUTPUT_CHANNELS x uint16 LE sub peaks
+#define REQ_SET_SUBHARM_SOLO        0x2C  // 1 byte 0/1; runtime only, never persisted
+#define REQ_GET_SUBHARM_SOLO        0x2D
+#define REQ_SET_SUBHARM_LINK        0x2E  // 1 byte 0/1, pair-linked synthesis
+#define REQ_GET_SUBHARM_LINK        0x2F
+#define REQ_SET_SUBHARM_DEPTH       0xA9  // float %, selectivity depth
+#define REQ_GET_SUBHARM_DEPTH       0xAA
+#define REQ_SET_SUBHARM_HOLD        0xAB  // float ms, selectivity hold time
+#define REQ_GET_SUBHARM_HOLD        0xAC
+#define REQ_SET_SUBHARM_CEILING     0xAD  // float dBFS sub ceiling (0 = off)
+#define REQ_GET_SUBHARM_CEILING     0xAE
+
 // Psychoacoustic bass enhancement (missing-fundamental harmonics; psybass.h)
 #define REQ_SET_PSYBASS             0x30
 #define REQ_GET_PSYBASS             0x31
@@ -143,6 +235,23 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define REQ_GET_PSYBASS_ORIGINAL    0x3B
 #define REQ_SET_PSYBASS_MASK        0x3C
 #define REQ_GET_PSYBASS_MASK        0x3D
+
+// Tube preamp emulation (indexed parameter access; tube.h).  One SET/GET pair
+// covers every parameter, so adding one must not add an opcode here.
+#define REQ_SET_TUBE_PARAM          0x3E  // wValue low byte = index (tube.h TUBE_PARAM_*), 4-byte float32 LE
+#define REQ_GET_TUBE_PARAM          0x3F  // wValue low byte = index, returns 4-byte float32 LE
+
+// Output limiter (limiter.h).  One opcode for everything: OUT sets, IN gets.
+// wValue = (output << 8) | index; SET payload and GET reply are float32 LE,
+// except the read-only GET blocks LIMITER_GET_METER / LIMITER_GET_STATUS.
+#define REQ_LIMITER                 0x81
+
+// Output latency option (output_latency.h).  One opcode: OUT sets a 1-byte
+// option ID (unknown IDs are ignored); IN with wValue 0 gets OutputLatencyStatus,
+// wValue 1 the option table as OutputLatencyOptionWire entries, others STALL.
+#define REQ_OUTPUT_LATENCY          0x03
+#define OUTPUT_LATENCY_GET_STATUS   0
+#define OUTPUT_LATENCY_GET_OPTIONS  1
 
 // Vendor Request Commands (EP0 control transfers)
 #define REQ_SET_EQ_PARAM    0x42
@@ -166,10 +275,10 @@ extern volatile uint32_t nominal_feedback_10_14;
 #define REQ_GET_STATUS      0x50
 #define REQ_SAVE_PARAMS     0x51
 // REQ_SAVE_OUTPUT_CONFIG (0x52): persist the live physical IO/output configuration
-// (output pins, output types, I2S MCK/BCK, SPDIF RX pin) into the directory's
-// device-global block.  Used in OUTPUT_CONFIG_MODE_INDEPENDENT (the "stored
-// independently, like master volume" mode); accepted but dormant in WITH_PRESET
-// mode.  No payload.
+// (output pins, output types, I2S MCK/BCK, SPDIF RX pin) and the output limiter
+// settings into the directory's device-global blocks.  Used in
+// OUTPUT_CONFIG_MODE_INDEPENDENT (the "stored independently, like master
+// volume" mode); accepted but dormant in WITH_PRESET mode.  No payload.
 //
 // Reassigned from the former REQ_LOAD_PARAMS — a deprecated synchronous "revert
 // to saved" that ran flash_load_params()->preset_load() in the USB control/IRQ
@@ -177,10 +286,12 @@ extern volatile uint32_t nominal_feedback_10_14;
 // SPDIF input.  Hosts use the deferred, SPDIF-safe REQ_PRESET_LOAD (0x91) instead.
 #define REQ_SAVE_OUTPUT_CONFIG  0x52
 #define REQ_FACTORY_RESET   0x53
-#define REQ_SET_CHANNEL_GAIN 0x54
-#define REQ_GET_CHANNEL_GAIN 0x55
-#define REQ_SET_CHANNEL_MUTE 0x56
-#define REQ_GET_CHANNEL_MUTE 0x57
+// Device-global input source names; see Documentation/Features/input_source_names_spec.md.
+#define REQ_SET_INPUT_SOURCE_NAME   0x54  // wValue = source ID, payload = 1-32 byte name (leading NUL clears)
+#define REQ_GET_INPUT_SOURCE_NAME   0x55  // wValue = source ID, returns 32-byte NUL-terminated name (zeros = unnamed)
+// Device-global board name; see Documentation/Features/device_name_spec.md.
+#define REQ_SET_DEVICE_NAME         0x56  // wValue = 0, payload = 1-32 byte name (leading NUL clears)
+#define REQ_GET_DEVICE_NAME         0x57  // wValue = 0, returns 32-byte NUL-terminated name (zeros = unnamed)
 #define REQ_SET_LOUDNESS            0x58
 #define REQ_GET_LOUDNESS            0x59
 #define REQ_SET_LOUDNESS_REF        0x5A
@@ -232,6 +343,13 @@ extern volatile uint32_t nominal_feedback_10_14;
 // Device Identification Commands
 #define REQ_GET_SERIAL              0x7E
 #define REQ_GET_PLATFORM            0x7F
+#define REQ_GET_BUILD_INFO          0x80  // 64-byte git-describe/date blob; provenance for
+                                          // humans only, no software may gate on it
+
+// Clock / audio-path diagnostics: the packed ClockDiagPacket latched by the
+// 1 Hz clock_diag poll.  Zero-length unless built with -DDSPI_CLOCK_DIAG=ON,
+// or when the packet does not fit the requesting transport (UART/I2C).
+#define REQ_GET_CLOCK_DIAG          0x82
 
 // Clip Detection Commands
 #define REQ_CLEAR_CLIPS             0x83
@@ -529,13 +647,17 @@ typedef struct __attribute__((packed)) {
 #define CTRL_IFACE_PROTO_VERSION    1
 
 // Defaults (both interfaces ship disabled; one-time USB setup enables them)
+#ifndef DSPI_PLATFORM_PINS
 #define UART_CTRL_DEFAULT_TX_PIN    16
 #define UART_CTRL_DEFAULT_RX_PIN    17
+#endif
 #define UART_CTRL_DEFAULT_BAUD      115200u
 #define UART_CTRL_BAUD_MIN          9600u
 #define UART_CTRL_BAUD_MAX          1000000u
+#ifndef DSPI_PLATFORM_PINS
 #define I2C_CTRL_DEFAULT_SDA_PIN    18
 #define I2C_CTRL_DEFAULT_SCL_PIN    19
+#endif
 #define I2C_CTRL_DEFAULT_ADDRESS    0x42
 #define I2C_CTRL_ADDRESS_MIN        0x08
 #define I2C_CTRL_ADDRESS_MAX        0x77
@@ -559,11 +681,19 @@ typedef struct __attribute__((packed)) {
 #define PLATFORM_RP2040             0
 #define PLATFORM_RP2350             1
 
-// Firmware version (BCD encoded: major in high byte, minor.patch in low byte)
+// Firmware version.  The packed form squeezes minor and patch into one nibble
+// each (plain nibble packing, not BCD; no carry), so each caps at 15.  It only
+// feeds the legacy bytes of REQ_GET_PLATFORM; see
+// Documentation/Features/firmware_versioning_spec.md.
 #define FW_VERSION_MAJOR            1
 #define FW_VERSION_MINOR            1
-#define FW_VERSION_PATCH            5
-#define FW_VERSION_BCD              ((FW_VERSION_MAJOR << 8) | (FW_VERSION_MINOR << 4) | FW_VERSION_PATCH)
+#define FW_VERSION_PATCH            6
+#define FW_VERSION_PACKED           ((FW_VERSION_MAJOR << 8) | (FW_VERSION_MINOR << 4) | FW_VERSION_PATCH)
+
+// Pre-release ordinal: 0 = final release, 1..255 = beta N of this patch.  Betas
+// share their patch number, so this byte is the only thing telling two of them
+// apart; it must be zeroed in the same commit that tags the final release.
+#define FW_VERSION_BETA             0
 
 // Universal "reset to default" escape hatch for every single-pin SET command
 // (REQ_SET_OUTPUT_PIN, REQ_SET_I2S_BCK_PIN, REQ_SET_MCK_PIN, REQ_SET_ADAT_PIN,
@@ -588,6 +718,7 @@ typedef struct __attribute__((packed)) {
 #define OUTPUT_TYPE_SPDIF           0
 #define OUTPUT_TYPE_I2S             1
 
+#ifndef DSPI_PLATFORM_PINS
 // I2S default pins
 #define PICO_I2S_BCK_PIN            14   // BCK; LRCLK = BCK + 1 = GPIO 15
 
@@ -624,6 +755,7 @@ typedef struct __attribute__((packed)) {
 #else
 #define PICO_I2S_MCK_PIN            21
 #endif
+#endif  // !DSPI_PLATFORM_PINS
 
 // S/PDIF RX DMA channel assignments (explicit, not auto-claimed)
 #if PICO_RP2350
@@ -632,6 +764,36 @@ typedef struct __attribute__((packed)) {
 #else
 #define PICO_SPDIF_RX_DMA_CH0      4
 #define PICO_SPDIF_RX_DMA_CH1      5
+#endif
+
+// Soft VCXO (system PLL fractional trim, soft_vcxo.c): two explicit DMA
+// channels, DMA timer 0, and one PWM slice used purely as a DREQ pacer
+// (no GPIO).  RP2350 slice 8 has no bondable GPIO on RP2350A, so it can
+// never conflict; RP2040 slice 7 (GPIOs 14/15) is guarded against in the
+// control-surface PWM LED bind path.
+#if PICO_RP2350
+#define SOFT_VCXO_DMA_PULSE        11
+#define SOFT_VCXO_DMA_PACE         12
+#define SOFT_VCXO_PWM_SLICE         8
+#else
+#define SOFT_VCXO_DMA_PULSE        10
+#define SOFT_VCXO_DMA_PACE         11
+#define SOFT_VCXO_PWM_SLICE         7
+#endif
+#define SOFT_VCXO_DMA_TIMER         0
+
+// Output slot rings: RP2040 lacks ENDLESS-mode DMA, so each slot's
+// free-running ring needs a reload partner channel (slot i uses
+// OUTPUT_SLOT_RELOAD_DMA_BASE + i). RP2350 uses ENDLESS mode, no partner.
+#if !PICO_RP2350
+#define OUTPUT_SLOT_RELOAD_DMA_BASE 6
+#endif
+
+// Clock / audio-path diagnostics (clock_diag.c and the statics it reads in
+// soft_vcxo.c, input_servo.c, spdif_input.c): set by the DSPI_CLOCK_DIAG CMake
+// option, compiled out otherwise.
+#ifndef DSPI_CLOCK_DIAG
+#define DSPI_CLOCK_DIAG            0
 #endif
 
 // Number of configurable outputs (SPDIF + PDM)
@@ -758,7 +920,7 @@ typedef struct {
     float             vol_mul_start;   // Master-scaled vol at sample 0
     float             vol_mul_step;    // Per-sample increment
     uint32_t          delay_write_idx;  // Snapshot for Core 1 delay processing
-    int32_t          *spdif_out[3];     // Pairs 1-3 output buffers (NULL = skip)
+    int32_t          *spdif_out[3];     // Pairs 1-3 slot staging (interleaved S24)
     // ADAT-active snapshot for THIS packet: both cores must pick the same
     // slot finalization mode (in-place S24 staging vs fused convert+
     // interleave) so ADAT never reads unconverted rows.  See output_s24.h.
@@ -769,7 +931,7 @@ typedef struct {
     int32_t           vol_mul_start;   // Q15 master-scaled vol at sample 0
     int32_t           vol_mul_step;    // Q15 per-sample increment
     uint32_t          delay_write_idx;
-    int32_t          *spdif_out[1];    // SPDIF pair 2 output buffer (NULL = skip)
+    int32_t          *spdif_out[1];    // Pair 2 slot staging (interleaved S24)
 #endif
     // Loudness snapshot for THIS packet; Core 0 samples the coefficient
     // pointer and output mask once and both cores use the same view, so a
@@ -782,6 +944,14 @@ typedef struct {
     // Psychoacoustic bass snapshot for THIS packet; same single-view rationale.
     const void       *psybass_coeffs;  // PsybassCoeffs or NULL = off
     uint16_t          psybass_mask;    // Bit k = process output k
+    // Subharmonic synthesizer snapshot for THIS packet; same single-view rationale.
+    const void       *subharm_coeffs;  // SubharmCoeffs or NULL = off
+    uint16_t          subharm_mask;    // Bit k = process output k
+    uint8_t           subharm_flags;   // SUBHARM_FLAG_* (link pairs, solo)
+    uint8_t           subharm_phase;   // decimation phase at packet start
+    // Tube preamp snapshot for THIS packet; same single-view rationale.
+    const void       *tube_coeffs;     // TubeCoeffs or NULL = off
+    uint16_t          tube_mask;       // Bit k = process output k
 } Core1EqWork;
 
 // ----------------------------------------------------------------------------
@@ -989,13 +1159,15 @@ typedef struct __attribute__((packed)) {
 
 // Buffer Statistics Wire Format — fits in a single 64-byte control transfer
 typedef struct __attribute__((packed)) {
-    uint8_t consumer_free;       // [0-4] SPDIF buffers available for DMA
-    uint8_t consumer_prepared;   // [0-4] SPDIF buffers queued for DMA playback
+    uint8_t consumer_free;       // [0-16] free ring space, 48-frame buckets
+    uint8_t consumer_prepared;   // [0-16] ring fill, 48-frame buckets
     uint8_t consumer_playing;    // [0-1] DMA in-flight
     uint8_t consumer_fill_pct;   // Consumer pipeline fill %
     uint8_t consumer_min_fill_pct; // Lowest consumer fill since last reset
     uint8_t consumer_max_fill_pct; // Highest consumer fill since last reset
-    uint8_t pad[2];
+    uint16_t fill_centi_pct;     // Sample-granular fill, 0.01% units on the
+                                 // same 16-bucket scale (5000 = 50.00%).
+                                 // Was pad[2]; zero on older firmware.
 } SpdifBufferStats;              // 8 bytes
 
 typedef struct __attribute__((packed)) {
@@ -1015,6 +1187,28 @@ typedef struct __attribute__((packed)) {
     SpdifBufferStats spdif[4];   // Per-instance (unused zeroed)
     PdmBufferStats pdm;
 } BufferStatsPacket;             // 4 + 32 + 8 = 44 bytes
+
+// REQ_OUTPUT_LATENCY replies.  The effective option and its target depend on
+// the active source and rate; the requested ID is what both re-derive from.
+typedef struct __attribute__((packed)) {
+    uint8_t  requested_id;       // stored OutputLatencyId
+    uint8_t  effective_id;       // option in force (a stream-only request on USB differs)
+    uint16_t effective_us;       // ring fill target at the current rate, ceiling applied
+    uint16_t target_frames;      // live slot ring fill target
+    uint16_t batch_frames;       // stream-input batch at the current rate
+    uint8_t  pending;            // 1 until a SET has fully applied
+    uint8_t  option_count;       // entries in the OUTPUT_LATENCY_GET_OPTIONS reply
+    uint16_t reserved;
+} OutputLatencyStatus;           // 12 bytes
+
+typedef struct __attribute__((packed)) {
+    uint8_t  id;                 // OutputLatencyId
+    uint8_t  flags;              // OUTPUT_LATENCY_FLAG_* | OUTPUT_LATENCY_WIRE_AVAILABLE
+    uint16_t latency_us;         // nominal ring fill target
+    uint16_t batch_us;           // nominal stream-input batch
+    uint16_t effective_us;       // what selecting it gives now (source and rate applied)
+} OutputLatencyOptionWire;       // 8 bytes
+#define OUTPUT_LATENCY_WIRE_AVAILABLE  0x80u   // runs as itself on the active source
 
 extern uint8_t channel_band_counts[NUM_CHANNELS];
 extern volatile SystemStatusPacket global_status;
@@ -1047,6 +1241,16 @@ static inline int32_t clip_s24(int32_t x) {
     if (x > 0x7FFFFF) return 0x7FFFFF;
     if (x < -0x800000) return -0x800000;
     return x;
+}
+
+// Same rounding as (x + 32) >> 6, without wrapping when x is near INT32_MAX.
+static inline int32_t q28_to_s24(int32_t x) {
+    return clip_s24((x >> 6) + ((x >> 5) & 1));
+}
+
+// Block peak to the 0..32767 meter scale RP2350 reports.
+static inline uint16_t peak_to_meter_q28(int32_t pk) {
+    return ((uint32_t)pk >= (uint32_t)SAMPLE_FULL_SCALE_Q28) ? 32767 : (uint16_t)(pk >> 14);
 }
 
 // Q15 fixed-point multiply using 16-bit partial products.

@@ -11,6 +11,8 @@
 #include "vendor_commands.h"
 #include "usb_audio.h"
 #include "bulk_params.h"
+#include "control_surfaces.h"           // CsMacro sizes resp_small
+#include "control_surfaces_display.h"   // display instance exclusion
 
 #include <string.h>
 #include "pico/stdlib.h"
@@ -48,7 +50,9 @@ static volatile bool     frame_ready;       // complete frame awaiting dispatch
 
 // --- parked response (written by poll, drained by ISR) ---
 static uint8_t  resp_hdr[I2C_CTRL_RESP_HDR_LEN];
-static uint8_t  resp_small[64];             // copy of non-bulk GET payloads
+// Sized with _ext_resp_copy and the UART TX_COPY_MAX for the largest
+// non-bulk GET (the 132-byte CsMacro); the three must move together.
+static uint8_t  resp_small[sizeof(CsMacro)];   // copy of non-bulk GET payloads
 static const uint8_t *resp_payload;         // resp_small or bulk_param_buf
 static volatile uint16_t resp_len;
 static volatile bool     resp_ready;
@@ -346,10 +350,20 @@ uint8_t i2c_ctrl_validate(const I2cCtrlConfig *cfg) {
     if (!is_valid_gpio_pin(cfg->sda_pin) || !is_valid_gpio_pin(cfg->scl_pin))
         return PIN_CONFIG_INVALID_PIN;
     if (!cfg->enabled) return PIN_CONFIG_SUCCESS;
+#ifdef DSPI_PLATFORM_PINS
+    if (!dspi_platform_pin_pair_valid(DSPI_PIN_FN_I2C_CTRL, cfg->sda_pin, cfg->scl_pin))
+        return PIN_CONFIG_INVALID_PIN;
+#else
     if ((cfg->sda_pin & 1) != 0 || (cfg->scl_pin & 1) != 1)
         return PIN_CONFIG_INVALID_PIN;
     if (i2c_instance_index(cfg->sda_pin) != i2c_instance_index(cfg->scl_pin))
         return PIN_CONFIG_INVALID_PIN;
+#endif
+    // The CS display holds the other hardware instance as I2C master; a
+    // target config on the same instance (even on different pins) would
+    // reset that block out from under it.
+    if (cs_display_live_instance() == (int)i2c_instance_index(cfg->sda_pin))
+        return PIN_CONFIG_PIN_IN_USE;
     uint8_t st = ctrl_iface_check_pin(cfg->sda_pin);
     if (st == PIN_CONFIG_SUCCESS) st = ctrl_iface_check_pin(cfg->scl_pin);
     return st;
@@ -425,3 +439,8 @@ bool i2c_ctrl_owns_pin(uint8_t pin) {
 }
 
 bool i2c_ctrl_is_live(void) { return live; }
+
+int i2c_ctrl_live_instance(void) {
+    if (!live) return -1;
+    return (inst == i2c1) ? 1 : 0;
+}

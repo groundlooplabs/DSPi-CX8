@@ -25,22 +25,21 @@ typedef struct {
 extern volatile AudioState audio_state;
 extern volatile bool bypass_master_eq;
 
-// Per-channel gain and mute (output channels only: L, R, Sub)
-extern volatile float channel_gain_db[3];
-extern volatile int32_t channel_gain_mul[3];
-extern volatile float channel_gain_linear[3];
-extern volatile bool channel_mute[3];
-
 // Per-input-channel preamp gain (indexed by input channel: 0=USB L, 1=USB R,
 // 2..7 = extra channels in RP2350 8-channel USB mode)
 extern volatile float global_preamp_db[NUM_INPUT_CHANNELS];
 extern volatile int32_t global_preamp_mul[NUM_INPUT_CHANNELS];
 extern volatile float global_preamp_linear[NUM_INPUT_CHANNELS];
 
-// Active USB input channel count: 2 (stereo alts 1/2) or 8 (RP2350 alt 3).
-// The audio pipeline reads this to select the 8-channel matrix path and bypass
-// the stereo master chain.  Always 2 on RP2040.
+// Active USB input channel count: 2 (stereo alts 1/2) or 4/6/8
+// (RP2350 alts 3..6). Used by the input-agnostic audio pipeline to
+// select the number of active input channels. Always 2 on RP2040.
 extern volatile uint8_t usb_input_channels;
+
+// Longest gap between audio-carrying host packets since reset_buffer_watermarks(),
+// in microseconds (REQ_GET_STATUS 30), unlike wValue 8 not capped at 50 ms:
+// a host that stops sending without closing the stream shows here.
+extern volatile uint32_t usb_audio_worst_packet_gap_us;
 
 // Host-selected rate for the USB playback endpoint.  This remains distinct
 // from audio_state.freq while another input source owns the live pipeline.
@@ -92,6 +91,9 @@ extern volatile bool crossfeed_update_pending;
 // Psychoacoustic bass (config/state/coeffs live in psybass.c)
 #include "psybass.h"
 
+// Subharmonic synthesizer (config/state/coeffs live in subharm.c)
+#include "subharm.h"
+
 // Volume Leveller
 extern volatile LevellerConfig leveller_config;
 extern volatile bool leveller_update_pending;
@@ -133,16 +135,13 @@ extern uint8_t output_pins[];
 extern uint8_t output_types[];
 extern struct audio_spdif_instance *spdif_instance_ptrs[];
 extern struct audio_i2s_instance *i2s_instance_ptrs[];
-extern struct audio_buffer_pool *producer_pools[];
-extern struct audio_buffer_pool *slot_consumer_pools[];  // shared per-slot static consumer pools
-
-// Producer pool aliases (individual named, used by pipeline)
-extern struct audio_buffer_pool *producer_pool_1;
-extern struct audio_buffer_pool *producer_pool_2;
-#if PICO_RP2350
-extern struct audio_buffer_pool *producer_pool_3;
-extern struct audio_buffer_pool *producer_pool_4;
-#endif
+extern uint32_t output_rate_hz;
+// Per-slot output ring storage, shared by the slot's S/PDIF and I2S
+// instances across output-type switches (see usb_audio.c). Sized by the
+// S/PDIF ring geometry; the row length macro comes from pico/audio_spdif.h,
+// so include it only where that header is already present.
+#include "pico/audio_spdif.h"
+extern uint8_t slot_ring_store[][PICO_AUDIO_SPDIF_RING_BYTES];
 
 // I2S clock configuration
 extern uint8_t i2s_bck_pin;
@@ -164,6 +163,8 @@ extern uint8_t flash_set_startup_slot;
 
 extern volatile bool flash_set_output_config_mode_pending;
 extern uint8_t flash_set_output_config_mode_val;
+extern volatile bool flash_set_output_latency_pending;
+extern uint8_t flash_set_output_latency_id;
 extern volatile bool flash_save_output_config_pending;
 
 extern volatile bool flash_set_master_volume_mode_pending;
@@ -251,7 +252,14 @@ void apply_vol_index_to_audio(uint8_t vol_index);
 // ----------------------------------------------------------------------------
 
 void usb_sound_card_init(void);
-void audio_set_volume(int16_t volume);
+
+// UAC1 host volume write.  Applies and returns true only while USB is the input
+// source; otherwise parks the value and leaves audio_state.volume untouched.
+bool audio_set_volume(int16_t volume);
+
+// On a switch to USB, apply a host volume parked while another input was live.
+// No-op if a vendor, control-surface or preset write has superseded it.
+void audio_thaw_host_volume(void);
 
 // Push a master-volume change to the host over the interrupt IN endpoint.
 // Called internally from update_master_volume(); vendor_commands.c brackets

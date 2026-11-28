@@ -2,11 +2,15 @@
 #include <stdlib.h>
 #include <math.h>
 #include "pdm_generator.h"
+#include "rta.h"
 #include "dsp_pipeline.h"
 #include "crossover.h"
 #include "usb_audio.h"
 #include "siggen.h"     // siggen_raw_mask: per-output EQ bypass in RAW mode
+#include "tube.h"
+#include "limiter.h"
 #include "output_s24.h" // RP2350 EQ worker: in-place S24 finalization
+#include "audio_clock_div.h"
 #include "pico/stdlib.h"
 #include "hardware/pio.h"
 #include "hardware/dma.h"
@@ -39,6 +43,12 @@ static uint8_t pdm_current_pin = PICO_PDM_PIN;
 
 // Enable/disable flag — set by Core 0 via pdm_set_enabled(), read by Core 1
 volatile bool pdm_enabled = false;
+
+// Hold handshake (pdm_hold_hw): Core 0 sets pdm_hold, Core 1 stops the SM/DMA
+// and clears pdm_hw_active.  Both sides store-then-dmb-then-load the other's
+// flag, so Core 1 never starts hardware that Core 0 believes is stopped.
+static volatile bool pdm_hold = false;
+static volatile bool pdm_hw_active = false;
 
 // Core 1 mode and EQ worker handshake
 volatile Core1Mode core1_mode = CORE1_MODE_IDLE;
@@ -92,7 +102,7 @@ typedef struct {
     int32_t err_acc;   // Error accumulator for feedback
 } noise_shaper_t;
 
-static inline int32_t noise_shaped_dither(noise_shaper_t *ns, int32_t raw_dither, int32_t quant_error) {
+static inline int32_t pdm_noise_shaped_dither(noise_shaper_t *ns, int32_t raw_dither, int32_t quant_error) {
     // Accumulate quantization error with decay (LP filter on error)
     // Decay factor 0.97 in Q8 = 248
     ns->err_acc = ((ns->err_acc * 248) >> 8) + (quant_error >> 6);
@@ -140,9 +150,13 @@ void pdm_flash_silence(void) {
     __dmb();
 }
 
+_Static_assert(PDM_OVERSAMPLE == 256, "PDM runs the shared 256*Fs base divider");
+
 void pdm_update_clock(uint32_t freq) {
-    float div = (float)clock_get_hz(clk_sys) / (float)(freq * PDM_OVERSAMPLE);
-    pio_sm_set_clkdiv(PDM_PIO, PDM_SM, div);
+    // The shared base (audio_clock_div.h), never a float division whose
+    // rounding could differ from the other outputs' divider.
+    uint32_t div = audio_base_divider_16_8(freq);
+    pio_sm_set_clkdiv_int_frac(PDM_PIO, PDM_SM, (uint16_t)(div >> 8), (uint8_t)(div & 0xFFu));
 }
 
 void pdm_setup_hw(uint8_t pin) {
@@ -178,16 +192,17 @@ void pdm_setup_hw(uint8_t pin) {
 }
 
 void pdm_change_pin(uint8_t new_pin) {
-    assert(!pdm_enabled);
-    assert(core1_mode != CORE1_MODE_PDM);
+    assert(!pdm_hw_active);
 
     // Safety: stop SM and abort DMA (should already be stopped)
     pio_sm_set_enabled(PDM_PIO, PDM_SM, false);
     dma_channel_abort(pdm_dma_chan);
 
-    // Release old pin → high-Z
-    gpio_set_function(pdm_current_pin, GPIO_FUNC_NULL);
-    gpio_set_dir(pdm_current_pin, GPIO_IN);
+    // Release old pin → high-Z, only while it is still muxed to our PIO.
+    if (gpio_get_function(pdm_current_pin) == (gpio_function_t)pio_get_funcsel(PDM_PIO)) {
+        gpio_set_function(pdm_current_pin, GPIO_FUNC_NULL);
+        gpio_set_dir(pdm_current_pin, GPIO_IN);
+    }
 
     // Init new pin for PIO
     pio_gpio_init(PDM_PIO, new_pin);
@@ -201,10 +216,56 @@ void pdm_change_pin(uint8_t new_pin) {
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
     pio_sm_init(PDM_PIO, PDM_SM, pdm_pio_offset, &c);
 
-    // Restore clock divider (pio_sm_init resets it)
-    pdm_update_clock(48000);
+    // Restore clock divider (pio_sm_init resets it) at the live rate.
+    pdm_update_clock(audio_state.freq);
 
     pdm_current_pin = new_pin;
+}
+
+uint8_t pdm_get_pin(void) {
+    return pdm_current_pin;
+}
+
+bool pdm_pin_needs_move(uint8_t want) {
+    return pdm_dma_chan >= 0 && want != pdm_current_pin;
+}
+
+bool pdm_hw_is_active(void) {
+    return pdm_hw_active;
+}
+
+bool pdm_hold_hw(uint32_t timeout_us) {
+    pdm_hold = true;
+    __dmb();
+    __sev();
+    uint32_t start = time_us_32();
+    while (pdm_hw_active) {
+        if (time_us_32() - start > timeout_us) return false;
+        tight_loop_contents();
+    }
+    __dmb();
+    return true;
+}
+
+void pdm_release_hw(void) {
+    __dmb();
+    pdm_hold = false;
+    __sev();
+}
+
+// Free sample slots in the Core 0 to Core 1 message ring (SPSC, 256
+// entries, one kept open). Producer-side read; Core 1 only ADDS space,
+// so a caller-side admission check on this value stays valid until the
+// pushes that follow it.
+uint32_t __not_in_flash_func(pdm_ring_free_slots)(void) {
+    return 255u - (uint8_t)(pdm_head - pdm_tail);
+}
+
+// True while Core 1 is actually emptying the push queue: PDM mode, enabled,
+// not held, hardware running (fade-outs included, they drain it too).  An
+// undrained queue fills and would stall ring admission for every output.
+bool __not_in_flash_func(pdm_queue_is_draining)(void) {
+    return core1_mode == CORE1_MODE_PDM && pdm_enabled && !pdm_hold && pdm_hw_active;
 }
 
 void __not_in_flash_func(pdm_push_sample)(int32_t sample, bool reset) {
@@ -244,7 +305,8 @@ static void __not_in_flash_func(pdm_processing_loop)() {
 
     while (core1_mode == CORE1_MODE_PDM || fade_out_pos > 0) {
         // ---- Enable/disable state machine ----
-        if (!pdm_enabled && fade_out_pos == 0) {
+        const bool run = pdm_enabled && !pdm_hold;
+        if (!run && fade_out_pos == 0) {
             if (hw_running) {
                 // Start fade-out instead of immediate stop
                 fade_out_pos = PDM_FADE_IN_SAMPLES;
@@ -255,12 +317,21 @@ static void __not_in_flash_func(pdm_processing_loop)() {
         }
 
         // Cancel fade-out if re-enabled
-        if (pdm_enabled && fade_out_pos > 0) {
+        if (run && fade_out_pos > 0) {
             fade_in_pos = PDM_FADE_IN_SAMPLES - fade_out_pos;
             fade_out_pos = 0;
         }
 
         if (!hw_running) {
+            // Claim the hardware, then back off if Core 0 raised a hold in
+            // the meantime (pairs with pdm_hold_hw's store-dmb-load).
+            pdm_hw_active = true;
+            __dmb();
+            if (pdm_hold) {
+                pdm_hw_active = false;
+                continue;
+            }
+
             // Re-enable: reset state, refill silence, restart hardware
             for (int i = 0; i < PDM_DMA_BUFFER_SIZE; i++)
                 pdm_dma_buffer[i] = 0xAAAAAAAA;
@@ -368,6 +439,8 @@ static void __not_in_flash_func(pdm_processing_loop)() {
                 pio_sm_set_enabled(PDM_PIO, PDM_SM, false);
                 dma_channel_abort(pdm_dma_chan);
                 hw_running = false;
+                __dmb();
+                pdm_hw_active = false;
                 global_status.cpu1_load = 0;
                 continue;
             }
@@ -385,10 +458,12 @@ static void __not_in_flash_func(pdm_processing_loop)() {
             }
         } else {
             // Normal operation (including audio fade-in)
-            // Input Hard Limiter
+            // Hard-limit at 0 dBFS (2^29), then map full scale onto the
+            // stable modulation ceiling. Clamp first: the product needs it.
             int32_t pcm_val = (sample_value >> 14);
-            if (pcm_val > PDM_CLIP_THRESH) pcm_val = PDM_CLIP_THRESH;
-            if (pcm_val < -PDM_CLIP_THRESH) pcm_val = -PDM_CLIP_THRESH;
+            if (pcm_val > 32768) pcm_val = 32768;
+            if (pcm_val < -32768) pcm_val = -32768;
+            pcm_val = (pcm_val * PDM_FULL_SCALE) >> 15;
 
             // Audio fade-in
             if (fade_in_pos < PDM_FADE_IN_SAMPLES) {
@@ -403,7 +478,7 @@ static void __not_in_flash_func(pdm_processing_loop)() {
         // 256x Oversampling with 2nd-order sigma-delta modulator
         for (int chunk = 0; chunk < 8; chunk++) {
             int32_t raw_rand = (int32_t)(fast_rand() & PDM_DITHER_MASK) - (PDM_DITHER_MASK >> 1);
-            int32_t dither = noise_shaped_dither(&ns, raw_rand, local_pdm_err2 >> 8);
+            int32_t dither = pdm_noise_shaped_dither(&ns, raw_rand, local_pdm_err2 >> 8);
 
             uint32_t pdm_word = 0;
             for (int k = 0; k < 32; k++) {
@@ -452,6 +527,8 @@ static void __not_in_flash_func(pdm_processing_loop)() {
         pio_sm_set_enabled(PDM_PIO, PDM_SM, false);
         dma_channel_abort(pdm_dma_chan);
         hw_running = false;
+        __dmb();
+        pdm_hw_active = false;
     }
     global_status.cpu1_load = 0;
 }
@@ -487,6 +564,12 @@ static void __not_in_flash_func(eq_worker_loop)() {
         const PsybassCoeffs *pb_coeffs =
             (const PsybassCoeffs *)core1_eq_work.psybass_coeffs;
         uint16_t pb_mask = core1_eq_work.psybass_mask;
+        const TubeCoeffs *tb_coeffs =
+            (const TubeCoeffs *)core1_eq_work.tube_coeffs;
+        uint16_t tb_mask = core1_eq_work.tube_mask;
+        const SubharmCoeffs *sh_coeffs =
+            (const SubharmCoeffs *)core1_eq_work.subharm_coeffs;
+        uint16_t sh_mask = core1_eq_work.subharm_mask;
 
         // Crossfeed for Core 1's pairs, pre-EQ (Core 0 owns pair 0; snapshot
         // comes from core1_eq_work so both cores apply the same view).
@@ -495,12 +578,20 @@ static void __not_in_flash_func(eq_worker_loop)() {
                                 CORE1_EQ_FIRST_OUTPUT / 2, CORE1_EQ_LAST_OUTPUT / 2,
                                 buf_out, sample_count);
 
+        // Subharmonic synthesizer for Core 1's outputs, pre-crossover and
+        // ahead of psybass (snapshot comes from core1_eq_work so both cores
+        // share one view per packet).
+        subharm_process_outputs(sh_coeffs, sh_mask, core1_eq_work.subharm_flags,
+                                core1_eq_work.subharm_phase, CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
+                                buf_out, sample_count);
+
         // Process EQ + gain for outputs assigned to Core 1
         extern MatrixMixer matrix_mixer;
         for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
 
@@ -515,12 +606,21 @@ static void __not_in_flash_func(eq_worker_loop)() {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same predicate and snapshot.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
 
             // Output crossover + EQ
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch]) {
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
                 }
@@ -564,6 +664,11 @@ static void __not_in_flash_func(eq_worker_loop)() {
             }
         }
 
+        // Output limiter for Core 1's outputs, ahead of the delay lines.  It
+        // meets Core 0 inside when a link group spans both cores (limiter.h).
+        limiter_process_outputs(CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
+                                buf_out, sample_count, 1);
+
         // Delay for Core 1 outputs
         if (any_delay_active) {
             for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
@@ -589,12 +694,13 @@ static void __not_in_flash_func(eq_worker_loop)() {
             }
             global_status.peaks[CH_OUT_1 + out] = (uint16_t)(fminf(1.0f, peak) * 32767.0f);
             if (peak > CLIP_THRESH_F) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
         // Finalize Core 1's outputs (see output_s24.h), using Core 0's
         // per-packet mode snapshot so both cores agree.  ADAT active:
-        // convert rows 2-7 to S24 in place, even with no slot buffer, so
-        // ADAT always sees converted samples; otherwise fuse
+        // convert rows 2-7 to S24 in place first, so ADAT always sees
+        // converted samples; otherwise fuse
         // convert+interleave per pair.  Then interleave pairs 1-3.
         bool finalize_s24 = core1_eq_work.finalize_s24 != 0;
         if (finalize_s24) {
@@ -603,7 +709,6 @@ static void __not_in_flash_func(eq_worker_loop)() {
         }
         for (int p = 0; p < 3; p++) {
             int32_t *out_ptr = core1_eq_work.spdif_out[p];
-            if (!out_ptr) continue;
             int left_out = CORE1_EQ_FIRST_OUTPUT + p * 2;
             int right_out = left_out + 1;
             if (!matrix_mixer.outputs[left_out].enabled &&
@@ -673,6 +778,12 @@ static void __not_in_flash_func(eq_worker_loop)() {
         const PsybassCoeffs *pb_coeffs =
             (const PsybassCoeffs *)core1_eq_work.psybass_coeffs;
         uint16_t pb_mask = core1_eq_work.psybass_mask;
+        const TubeCoeffs *tb_coeffs =
+            (const TubeCoeffs *)core1_eq_work.tube_coeffs;
+        uint16_t tb_mask = core1_eq_work.tube_mask;
+        const SubharmCoeffs *sh_coeffs =
+            (const SubharmCoeffs *)core1_eq_work.subharm_coeffs;
+        uint16_t sh_mask = core1_eq_work.subharm_mask;
 
         // Crossfeed for Core 1's pair, pre-EQ (Core 0 owns pair 0; snapshot
         // comes from core1_eq_work so both cores apply the same view).
@@ -681,12 +792,20 @@ static void __not_in_flash_func(eq_worker_loop)() {
                                 CORE1_EQ_FIRST_OUTPUT / 2, CORE1_EQ_LAST_OUTPUT / 2,
                                 buf_out, sample_count);
 
+        // Subharmonic synthesizer for Core 1's outputs, pre-crossover and
+        // ahead of psybass (snapshot comes from core1_eq_work so both cores
+        // share one view per packet).
+        subharm_process_outputs(sh_coeffs, sh_mask, core1_eq_work.subharm_flags,
+                                core1_eq_work.subharm_phase, CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
+                                buf_out, sample_count);
+
         // Process EQ + gain for outputs assigned to Core 1
         extern MatrixMixer matrix_mixer;
         for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
 
@@ -701,12 +820,21 @@ static void __not_in_flash_func(eq_worker_loop)() {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same predicate and snapshot.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
 
             // Output crossover + EQ (block-based)
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch]) {
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
                 }
@@ -750,6 +878,11 @@ static void __not_in_flash_func(eq_worker_loop)() {
             }
         }
 
+        // Output limiter for Core 1's outputs, ahead of the delay lines.  It
+        // meets Core 0 inside when a link group spans both cores (limiter.h).
+        limiter_process_outputs(CORE1_EQ_FIRST_OUTPUT, CORE1_EQ_LAST_OUTPUT,
+                                buf_out, sample_count, 1);
+
         // Delay for Core 1 outputs
         if (any_delay_active) {
             for (int out = CORE1_EQ_FIRST_OUTPUT; out <= CORE1_EQ_LAST_OUTPUT; out++) {
@@ -773,24 +906,23 @@ static void __not_in_flash_func(eq_worker_loop)() {
                 int32_t a = abs(buf_out[out][i]);
                 if (a > peak) peak = a;
             }
-            global_status.peaks[CH_OUT_1 + out] = (uint16_t)(peak >> 13);
+            global_status.peaks[CH_OUT_1 + out] = peak_to_meter_q28(peak);
             if (peak > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
         // S/PDIF conversion for Core 1's pair (outputs 2-3 → int32 24-bit)
         {
             int32_t *out_ptr = core1_eq_work.spdif_out[0];
-            if (out_ptr) {
-                int left_out = CORE1_EQ_FIRST_OUTPUT;
-                int right_out = CORE1_EQ_FIRST_OUTPUT + 1;
-                if (!matrix_mixer.outputs[left_out].enabled &&
-                    !matrix_mixer.outputs[right_out].enabled) {
-                    memset(out_ptr, 0, sample_count * 8);
-                } else {
-                    for (uint32_t i = 0; i < sample_count; i++) {
-                        out_ptr[i*2]   = clip_s24((buf_out[left_out][i] + (1 << 5)) >> 6);
-                        out_ptr[i*2+1] = clip_s24((buf_out[right_out][i] + (1 << 5)) >> 6);
-                    }
+            int left_out = CORE1_EQ_FIRST_OUTPUT;
+            int right_out = CORE1_EQ_FIRST_OUTPUT + 1;
+            if (!matrix_mixer.outputs[left_out].enabled &&
+                !matrix_mixer.outputs[right_out].enabled) {
+                memset(out_ptr, 0, sample_count * 8);
+            } else {
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    out_ptr[i*2]   = q28_to_s24(buf_out[left_out][i]);
+                    out_ptr[i*2+1] = q28_to_s24(buf_out[right_out][i]);
                 }
             }
         }

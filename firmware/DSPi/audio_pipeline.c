@@ -22,17 +22,27 @@
 #include "flash_storage.h"
 #include "pdm_generator.h"
 #include "siggen.h"
+#include "rta.h"
 #include "upmix.h"
+#include "tube.h"
+#include "limiter.h"
 #include "adat_output.h"
 #include "output_s24.h"
 #include "loopback.h"   // DSPI_LOOPBACK slot-0 capture tap (self-guarded; empty otherwise)
-#include "pico/audio.h"
+#include "output_latency.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "hardware/timer.h"
+#include "hardware/irq.h"
 #include "hardware/sync.h"
+#include "hardware/dma.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+
+// Defined with the buffer statistics helpers below.
+static bool output_rings_pre_give(uint32_t frames);
+static void output_rings_write_block(uint32_t frames);
 
 // spdif0_consumer_fill is defined in usb_audio.c and read by main.c
 extern volatile uint8_t spdif0_consumer_fill;
@@ -43,6 +53,9 @@ extern volatile uint8_t spdif0_consumer_fill;
 
 // Loudness compensation filter state lives in loudness.c
 // (loudness_output_state[NUM_OUTPUT_CHANNELS], shared with the Core 1 worker).
+
+// Subharm decimation phase reference: absolute sample count of the packet start.
+static uint32_t sh_sample_ctr = 0;
 
 // Crossfeed per-pair state and published coefficients live in crossfeed.c
 // (crossfeed_pair_state[NUM_SPDIF_INSTANCES], current_crossfeed_coeffs).
@@ -57,6 +70,10 @@ float buf_out[NUM_OUTPUT_CHANNELS][192];
 #else
 int32_t buf_out[NUM_OUTPUT_CHANNELS][192];
 #endif
+
+// Per-slot staging: one block of interleaved S24 frames per slot, written by
+// both cores, copied into the slot ring only when the block is admitted.
+static int32_t slot_stage[NUM_SPDIF_INSTANCES][AUDIO_BUFFER_SAMPLES * 2];
 
 // Shared input buffers — file scope for pipeline access.  `input_bufs[]` lets
 // the per-input EQ + metering and the matrix address any input channel
@@ -156,6 +173,11 @@ void pipeline_request_soft_mute(uint32_t samples) {
     __dmb();
 }
 
+void pipeline_hold_soft_mute(uint32_t samples) {
+    if (preset_mute_request_counter < samples) preset_mute_request_counter = samples;
+    __dmb();
+}
+
 void pipeline_clear_soft_mute_request(void) {
     preset_mute_request_counter = 0;
     __dmb();
@@ -184,7 +206,8 @@ uint32_t pipeline_max_active_delay_samples(void) {
     for (int i = 0; i < NUM_DELAY_CHANNELS; i++) {
         if (channel_delay_samples[i] > max_delay) max_delay = channel_delay_samples[i];
     }
-    return (uint32_t)max_delay;
+    // The limiter's lookahead ring sits after the mute gain as well.
+    return (uint32_t)max_delay + limiter_latency_samples();
 }
 
 static inline float update_preset_mute_envelope(uint32_t sample_count, uint32_t sample_rate_hz) {
@@ -262,23 +285,24 @@ uint8_t __not_in_flash_func(active_input_channel_count)(void) {
     return (uint8_t)n;
 }
 
-void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
+// Never inline: a copy inlined into a flash caller (siggen_pump) would run the
+// whole pipeline from XIP, invisible to check_ram_placement.py.
+void __no_inline_not_in_flash_func(process_input_block)(uint32_t sample_count) {
     uint32_t packet_start = time_us_32();
-
-    // Get audio buffers for S/PDIF outputs
-#if PICO_RP2350
-    struct audio_buffer* audio_buf[4] = {NULL, NULL, NULL, NULL};
-    if (producer_pool_1) audio_buf[0] = take_audio_buffer(producer_pool_1, false);
-    if (producer_pool_2) audio_buf[1] = take_audio_buffer(producer_pool_2, false);
-    if (producer_pool_3) audio_buf[2] = take_audio_buffer(producer_pool_3, false);
-    if (producer_pool_4) audio_buf[3] = take_audio_buffer(producer_pool_4, false);
-#else
-    struct audio_buffer* audio_buf[2] = {NULL, NULL};
-    if (producer_pool_1) audio_buf[0] = take_audio_buffer(producer_pool_1, false);
-    if (producer_pool_2) audio_buf[1] = take_audio_buffer(producer_pool_2, false);
-#endif
+    // Must precede the Core 1 dispatch below: eq_worker_loop reads rta_view
+    // after work_ready, and rta_packet_end() reads it back after work_done.
+    rta_packet_begin(sample_count);
 
     update_slot0_fill_fast();
+
+    // Admission gate, hoisted ABOVE every output side effect (PDM pushes
+    // mid-function, slot ring writes and the ADAT push at the end): a rejected
+    // block must vanish from EVERY output together, PDM included, or the
+    // outputs acquire a permanent content offset. Space only grows between
+    // here and the writes, so early admission stays valid.
+    bool rings_admit = output_rings_pre_give(sample_count);
+    if (!rings_admit && sample_count) output_ring_drops++;
+
     // Watermark tracking is diagnostic-only; run at lower cadence to keep
     // the packet callback lean under heavy DSP/output load.
     static uint8_t watermark_div = 0;
@@ -288,14 +312,6 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
 
     uint32_t sample_rate_hz = audio_state.freq;
     float preset_mute_gain = update_preset_mute_envelope(sample_count, sample_rate_hz);
-
-    for (int b = 0; b < NUM_SPDIF_INSTANCES; b++) {
-        if (audio_buf[b]) {
-            audio_buf[b]->sample_count = sample_count;
-        } else if (!preset_loading && (matrix_mixer.outputs[b*2].enabled || matrix_mixer.outputs[b*2+1].enabled)) {
-            spdif_overruns++;
-        }
-    }
 
 #if PICO_RP2350
     // ------------------------------------------------------------------------
@@ -312,9 +328,8 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
     //
     // Mute sources:
     //   1. UAC1 host MUTE control (audio_state.mute) — USB-gated so the OS
-    //      mute key can't silence SPDIF playback.  audio_state.vol_mul itself
-    //      is already frozen at the last USB-active value because
-    //      audio_set_volume() bails before touching it when source != USB.
+    //      mute key can't silence SPDIF playback.  Host volume is likewise
+    //      parked by audio_set_volume() when source != USB.
     //   2. REQ_SET_USER_MUTE vendor channel (user_mute) — always honored, no
     //      input-source guard.  Symmetric with REQ_SET_USER_VOLUME's
     //      always-apply contract: an external control surface that mutes via
@@ -375,9 +390,23 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // the low band before any high-pass crossover removes it).
     const PsybassCoeffs *pb_coeffs = (const PsybassCoeffs *)current_psybass_coeffs;
     uint16_t pb_mask = psybass_config.output_mask;
+    // Tube preamp snapshot: same model, runs after psybass, pre-crossover.
+    const TubeCoeffs *tb_coeffs = (const TubeCoeffs *)current_tube_coeffs;
+    uint16_t tb_mask = tube_config.output_mask;
 
-    // Pre-compute PDM scale factor
-    const float pdm_scale = (float)(1 << 28);
+    // Subharmonic synthesizer snapshot for this packet: same model as psybass
+    // (pointer NULL = disabled, output mask, shared with Core 1 via
+    // core1_eq_work).  Runs per output pre-crossover, ahead of psybass.
+    const SubharmCoeffs *sh_coeffs = (const SubharmCoeffs *)current_subharm_coeffs;
+    uint16_t sh_mask = subharm_config.output_mask;
+    uint8_t  sh_flags = subharm_flags_snapshot();
+    // One decimation phase per packet for every output, so the sub path never
+    // drifts between slots when an output re-enters processing.
+    uint8_t  sh_phase = subharm_packet_phase(sh_coeffs, sh_sample_ctr);
+    sh_sample_ctr += sample_count;
+
+    // PDM input shares the RP2040 sample scale (full scale 2^29).
+    const float pdm_scale = (float)SAMPLE_FULL_SCALE_Q28;
 
     // ========== PASS 2: Per-Input EQ + Metering ==========
     // Each active input channel gets its own PEQ (the generalized "master EQ"),
@@ -395,6 +424,7 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         }
         global_status.peaks[k] = (uint16_t)(fminf(1.0f, pk) * 32767.0f);
         if (pk > CLIP_THRESH_F) global_status.clip_flags |= (1u << k);
+        rta_tap(RTA_TAP_INPUT, (uint8_t)k, ibuf, sample_count);
     }
     for (int k = n_active_inputs; k < NUM_INPUT_CHANNELS; k++)
         global_status.peaks[k] = 0;
@@ -443,6 +473,7 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
             global_status.peaks[row] = (uint16_t)(fminf(1.0f, pk) * 32767.0f);
             if (pk > CLIP_THRESH_F) global_status.clip_flags |= (1u << row);
+            rta_tap(RTA_TAP_INPUT, (uint8_t)row, dbuf, sample_count);
         }
     } else {
         upmix_park();
@@ -509,7 +540,15 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // (resync runs on this same thread, so the value cannot change mid-call).
     bool finalize_s24 = adat_output_is_active();
 
-    if (core1_mode == CORE1_MODE_EQ_WORKER) {
+    // One mode snapshot for the limiter and the branch below, so both agree.
+    bool dual_core = (core1_mode == CORE1_MODE_EQ_WORKER);
+    // Output limiter packet setup: must precede the Core 1 dispatch.  An
+    // all-zero composite gain is what lets it switch its delay silently.
+    limiter_packet_begin(sample_count,
+                         vol_mul_master_start == 0.0f && vol_mul_master_target == 0.0f,
+                         dual_core);
+
+    if (dual_core) {
         // --- Dual-core path: Core 1 handles EQ+delay+SPDIF for outputs 2-7 ---
 
         // Dispatch to Core 1 — both cores share the same vol ramp params so
@@ -525,9 +564,15 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.xfeed_mask = xf_mask;
         core1_eq_work.psybass_coeffs = pb_coeffs;
         core1_eq_work.psybass_mask = pb_mask;
-        core1_eq_work.spdif_out[0] = audio_buf[1] ? (int32_t *)audio_buf[1]->buffer->bytes : NULL;
-        core1_eq_work.spdif_out[1] = audio_buf[2] ? (int32_t *)audio_buf[2]->buffer->bytes : NULL;
-        core1_eq_work.spdif_out[2] = audio_buf[3] ? (int32_t *)audio_buf[3]->buffer->bytes : NULL;
+        core1_eq_work.tube_coeffs = tb_coeffs;
+        core1_eq_work.tube_mask = tb_mask;
+        core1_eq_work.subharm_coeffs = sh_coeffs;
+        core1_eq_work.subharm_mask = sh_mask;
+        core1_eq_work.subharm_flags = sh_flags;
+        core1_eq_work.subharm_phase = sh_phase;
+        core1_eq_work.spdif_out[0] = slot_stage[1];
+        core1_eq_work.spdif_out[1] = slot_stage[2];
+        core1_eq_work.spdif_out[2] = slot_stage[3];
         core1_eq_work.work_done = false;
         __dmb();
         core1_eq_work.work_ready = true;
@@ -538,11 +583,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // Pre-EQ so per-output (headphone) EQ shapes the post-crossfeed signal.
         crossfeed_process_pairs(xf_coeffs, xf_mask, 0, 0, buf_out, sample_count);
 
+        // Subharmonic synthesizer for Core 0's outputs, pre-crossover and
+        // ahead of psybass so it divides the program bass rather than
+        // synthesized harmonics.  Linked pairs, singles and resets are all
+        // decided inside the pass from the per-packet snapshot.
+        subharm_process_outputs(sh_coeffs, sh_mask, sh_flags, sh_phase,
+                                0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count);
+
         // Core 0: EQ + gain for outputs 0-1
         for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
             // Psychoacoustic bass on masked outputs, pre-crossover (must see
@@ -556,10 +609,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same skip-and-reset predicate.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch]) {
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
                 }
@@ -606,10 +668,16 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         }
 
         // PDM is inactive in EQ_WORKER mode and owned by neither core's
-        // output loop; keep its loudness/psybass state cleared so the first
-        // packet after a switch back to single-core starts clean.
+        // output loop; keep its loudness/psybass/subharm state cleared so the
+        // first packet after a switch back to single-core starts clean.
         loudness_reset_output_state(&loudness_output_state[NUM_OUTPUT_CHANNELS - 1]);
         psybass_reset_output_state(&psybass_output_state[NUM_OUTPUT_CHANNELS - 1]);
+        tube_reset_output_state(&tube_output_state[NUM_OUTPUT_CHANNELS - 1]);
+        subharm_reset_output_state(&subharm_output_state[NUM_OUTPUT_CHANNELS - 1]);
+
+        // Output limiter for Core 0's outputs; meets Core 1 inside when a
+        // link group spans both cores (limiter.h).
+        limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
 
         // Core 0: Delay for outputs 0-1
         if (any_delay_active) {
@@ -636,29 +704,25 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
             global_status.peaks[CH_OUT_1 + out] = (uint16_t)(fminf(1.0f, peak) * 32767.0f);
             if (peak > CLIP_THRESH_F) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
         // PDM is inactive in EQ_WORKER mode
         global_status.peaks[CH_OUT_SUB] = 0;
 
         // Core 0: finalize outputs 0-1 (see output_s24.h).  ADAT active:
-        // convert to S24 in place, even with no slot buffer, so ADAT always
-        // sees converted samples; otherwise fuse convert+interleave and skip
-        // the staging pass.  Then S/PDIF pair 0.
+        // convert to S24 in place first, so ADAT always sees converted
+        // samples; otherwise fuse convert+interleave and skip the in-place
+        // pass.  Then S/PDIF pair 0.
         if (finalize_s24) {
             output_block_to_s24_inplace(buf_out[0], sample_count);
             output_block_to_s24_inplace(buf_out[1], sample_count);
         }
-        if (audio_buf[0]) {
-            int left_ch = 0, right_ch = 1;
-            if (!matrix_mixer.outputs[left_ch].enabled && !matrix_mixer.outputs[right_ch].enabled) {
-                memset(audio_buf[0]->buffer->bytes, 0, sample_count * 8);
-            } else {
-                int32_t *out_ptr = (int32_t *)audio_buf[0]->buffer->bytes;
-                if (finalize_s24)
-                    output_pair_interleave_s24(out_ptr, buf_out[0], buf_out[1], sample_count);
-                else
-                    output_pair_convert_interleave(out_ptr, buf_out[0], buf_out[1], sample_count);
-            }
+        if (!matrix_mixer.outputs[0].enabled && !matrix_mixer.outputs[1].enabled) {
+            memset(slot_stage[0], 0, sample_count * 8);
+        } else if (finalize_s24) {
+            output_pair_interleave_s24(slot_stage[0], buf_out[0], buf_out[1], sample_count);
+        } else {
+            output_pair_convert_interleave(slot_stage[0], buf_out[0], buf_out[1], sample_count);
         }
 
         // Wait for Core 1 (EQ + delay + S/PDIF for outputs 2-7)
@@ -678,12 +742,17 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         crossfeed_process_pairs(xf_coeffs, xf_mask, 0, NUM_SPDIF_INSTANCES - 1,
                                 buf_out, sample_count);
 
+        // Subharmonic synthesizer, pre-crossover (see dual-core branch above).
+        subharm_process_outputs(sh_coeffs, sh_mask, sh_flags, sh_phase,
+                                0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count);
+
         // EQ + gain (per-sample vol ramp, see Core 0 dual-core branch above for
         // rationale; steady-state step==0 falls back to constant-gain path).
         for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
             // Psychoacoustic bass, pre-crossover (see dual-core branch above).
@@ -695,10 +764,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same skip-and-reset predicate.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch]) {
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
                 }
@@ -738,6 +816,9 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
         }
 
+        // Output limiter, post-gain and ahead of the delay lines (limiter.h).
+        limiter_process_outputs(0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count, 0);
+
         // Delay
         if (any_delay_active) {
             for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
@@ -764,25 +845,24 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
             global_status.peaks[CH_OUT_1 + out] = (uint16_t)(fminf(1.0f, peak) * 32767.0f);
             if (peak > CLIP_THRESH_F) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
         // Finalize outputs 0-7 (see output_s24.h).  ADAT active: convert to
-        // S24 in place, even with no slot buffer, so ADAT always sees
-        // converted samples; otherwise fuse convert+interleave per pair and
-        // skip the staging pass.
+        // S24 in place first, so ADAT always sees converted samples; otherwise
+        // fuse convert+interleave per pair and skip the in-place pass.
         if (finalize_s24) {
             for (int out = 0; out < NUM_SPDIF_INSTANCES * 2; out++)
                 output_block_to_s24_inplace(buf_out[out], sample_count);
         }
         for (int pair = 0; pair < 4; pair++) {
-            if (!audio_buf[pair]) continue;
             int left_ch = pair * 2;
             int right_ch = pair * 2 + 1;
             if (!matrix_mixer.outputs[left_ch].enabled && !matrix_mixer.outputs[right_ch].enabled) {
-                memset(audio_buf[pair]->buffer->bytes, 0, sample_count * 8);
+                memset(slot_stage[pair], 0, sample_count * 8);
                 continue;
             }
-            int32_t *out_ptr = (int32_t *)audio_buf[pair]->buffer->bytes;
+            int32_t *out_ptr = slot_stage[pair];
             if (finalize_s24)
                 output_pair_interleave_s24(out_ptr, buf_out[left_ch], buf_out[right_ch], sample_count);
             else
@@ -798,15 +878,20 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
             global_status.peaks[CH_OUT_SUB] = (uint16_t)(fminf(1.0f, peak_sub) * 32767.0f);
             if (peak_sub > CLIP_THRESH_F) global_status.clip_flags |= (1u << CH_OUT_SUB);
-            for (uint32_t i = 0; i < sample_count; i++) {
-                int32_t pdm_sample_q28 = (int32_t)(buf_out[NUM_OUTPUT_CHANNELS-1][i] * pdm_scale);
-                pdm_push_sample(pdm_sample_q28, false);
+            rta_tap(RTA_TAP_OUTPUT, NUM_OUTPUT_CHANNELS - 1, buf_out[NUM_OUTPUT_CHANNELS-1], sample_count);
+            if (rings_admit) {
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    float x = fmaxf(-1.0f, fminf(1.0f, buf_out[NUM_OUTPUT_CHANNELS-1][i]));
+                    int32_t pdm_sample_q28 = (int32_t)(x * pdm_scale);
+                    pdm_push_sample(pdm_sample_q28, false);
+                }
             }
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
         }
 #endif
     }
+    limiter_packet_end(sample_count);
 
     // (Per-input peaks/clip are written in PASS 2, above.)
 
@@ -859,6 +944,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // runs per output pre-crossover, shared with Core 1 via core1_eq_work.
     const PsybassCoeffs *pb_coeffs = (const PsybassCoeffs *)current_psybass_coeffs;
     uint16_t pb_mask = psybass_config.output_mask;
+    // Tube preamp snapshot: same model, runs after psybass, pre-crossover.
+    const TubeCoeffs *tb_coeffs = (const TubeCoeffs *)current_tube_coeffs;
+    uint16_t tb_mask = tube_config.output_mask;
+
+    // Subharmonic synthesizer snapshot for this packet (see RP2350 branch
+    // above): per output pre-crossover, ahead of psybass, shared with Core 1.
+    const SubharmCoeffs *sh_coeffs = (const SubharmCoeffs *)current_subharm_coeffs;
+    uint16_t sh_mask = subharm_config.output_mask;
+    uint8_t  sh_flags = subharm_flags_snapshot();
+    // One decimation phase per packet for every output, so the sub path never
+    // drifts between slots when an output re-enters processing.
+    uint8_t  sh_phase = subharm_packet_phase(sh_coeffs, sh_sample_ctr);
+    sh_sample_ctr += sample_count;
 
     // ========== PASS 2: Per-Input EQ + Metering ========== (RP2040: 2 inputs)
     for (int k = 0; k < NUM_INPUT_CHANNELS; k++) {
@@ -870,8 +968,9 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         for (uint32_t i = 0; i < sample_count; i++) {
             int32_t a = abs(ibuf[i]); if (a > pk) pk = a;
         }
-        global_status.peaks[k] = (uint16_t)(pk >> 13);
+        global_status.peaks[k] = peak_to_meter_q28(pk);
         if (pk > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << k);
+        rta_tap(RTA_TAP_INPUT, (uint8_t)k, ibuf, sample_count);
     }
 
     // ========== PASS 2.5: Volume Leveller ========== (masks select L/R)
@@ -918,7 +1017,15 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
     // PDM output index
     int pdm_out = NUM_OUTPUT_CHANNELS - 1;
 
-    if (core1_mode == CORE1_MODE_EQ_WORKER) {
+    // One mode snapshot for the limiter and the branch below, so both agree.
+    bool dual_core = (core1_mode == CORE1_MODE_EQ_WORKER);
+    // Output limiter packet setup: must precede the Core 1 dispatch.  An
+    // all-zero composite gain is what lets it switch its delay silently.
+    limiter_packet_begin(sample_count,
+                         vol_mul_master_start_q15 == 0 && vol_mul_master_target == 0,
+                         dual_core);
+
+    if (dual_core) {
         // --- Dual-core path: Core 0 handles pair 1, Core 1 handles pair 2 ---
 
         // Dispatch to Core 1 — both cores share the same vol ramp params so
@@ -933,7 +1040,13 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         core1_eq_work.xfeed_mask = xf_mask;
         core1_eq_work.psybass_coeffs = pb_coeffs;
         core1_eq_work.psybass_mask = pb_mask;
-        core1_eq_work.spdif_out[0] = audio_buf[1] ? (int32_t *)audio_buf[1]->buffer->bytes : NULL;
+        core1_eq_work.tube_coeffs = tb_coeffs;
+        core1_eq_work.tube_mask = tb_mask;
+        core1_eq_work.subharm_coeffs = sh_coeffs;
+        core1_eq_work.subharm_mask = sh_mask;
+        core1_eq_work.subharm_flags = sh_flags;
+        core1_eq_work.subharm_phase = sh_phase;
+        core1_eq_work.spdif_out[0] = slot_stage[1];
         core1_eq_work.work_done = false;
         __dmb();
         core1_eq_work.work_ready = true;
@@ -943,11 +1056,17 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         // Core 0 owns pair 0; Core 1 runs pair 1 inside eq_worker_loop.
         crossfeed_process_pairs(xf_coeffs, xf_mask, 0, 0, buf_out, sample_count);
 
+        // Subharmonic synthesizer for Core 0's outputs, pre-crossover and
+        // ahead of psybass (see the RP2350 branch above).
+        subharm_process_outputs(sh_coeffs, sh_mask, sh_flags, sh_phase,
+                                0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count);
+
         // Core 0: EQ + gain for outputs 0-1 (SPDIF pair 1)
         for (int out = 0; out < CORE1_EQ_FIRST_OUTPUT; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
             // Psychoacoustic bass on masked outputs, pre-crossover (must see
@@ -961,10 +1080,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same skip-and-reset predicate.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch])
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
             }
@@ -1007,10 +1135,16 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         }
 
         // PDM is inactive in EQ_WORKER mode and owned by neither core's
-        // output loop; keep its loudness/psybass state cleared so the first
-        // packet after a switch back to single-core starts clean.
+        // output loop; keep its loudness/psybass/subharm state cleared so the
+        // first packet after a switch back to single-core starts clean.
         loudness_reset_output_state(&loudness_output_state[NUM_OUTPUT_CHANNELS - 1]);
         psybass_reset_output_state(&psybass_output_state[NUM_OUTPUT_CHANNELS - 1]);
+        tube_reset_output_state(&tube_output_state[NUM_OUTPUT_CHANNELS - 1]);
+        subharm_reset_output_state(&subharm_output_state[NUM_OUTPUT_CHANNELS - 1]);
+
+        // Output limiter for Core 0's outputs; meets Core 1 inside when a
+        // link group spans both cores (limiter.h).
+        limiter_process_outputs(0, CORE1_EQ_FIRST_OUTPUT - 1, buf_out, sample_count, 0);
 
         // Core 0: Delay for outputs 0-1
         if (any_delay_active) {
@@ -1035,21 +1169,22 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
                 int32_t a = abs(buf_out[out][i]);
                 if (a > peak) peak = a;
             }
-            global_status.peaks[CH_OUT_1 + out] = (uint16_t)(peak >> 13);
+            global_status.peaks[CH_OUT_1 + out] = peak_to_meter_q28(peak);
             if (peak > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
         // PDM is inactive in EQ_WORKER mode
         global_status.peaks[CH_OUT_SUB] = 0;
 
         // Core 0: S/PDIF conversion for pair 1
-        if (audio_buf[0]) {
+        {
             if (!matrix_mixer.outputs[0].enabled && !matrix_mixer.outputs[1].enabled) {
-                memset(audio_buf[0]->buffer->bytes, 0, sample_count * 8);
+                memset(slot_stage[0], 0, sample_count * 8);
             } else {
-                int32_t *out_ptr = (int32_t *)audio_buf[0]->buffer->bytes;
+                int32_t *out_ptr = slot_stage[0];
                 for (uint32_t i = 0; i < sample_count; i++) {
-                    out_ptr[i*2]   = clip_s24((buf_out[0][i] + (1 << 5)) >> 6);
-                    out_ptr[i*2+1] = clip_s24((buf_out[1][i] + (1 << 5)) >> 6);
+                    out_ptr[i*2]   = q28_to_s24(buf_out[0][i]);
+                    out_ptr[i*2+1] = q28_to_s24(buf_out[1][i]);
                 }
             }
         }
@@ -1072,12 +1207,17 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
         crossfeed_process_pairs(xf_coeffs, xf_mask, 0, NUM_SPDIF_INSTANCES - 1,
                                 buf_out, sample_count);
 
+        // Subharmonic synthesizer, pre-crossover (see dual-core branch above).
+        subharm_process_outputs(sh_coeffs, sh_mask, sh_flags, sh_phase,
+                                0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count);
+
         // EQ + gain (block-based, per-sample vol ramp; step==0 in steady state
         // → constant-gain path with no extra per-sample work).
         for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
             if (!matrix_mixer.outputs[out].enabled) {
                 loudness_reset_output_state(&loudness_output_state[out]);
                 psybass_reset_output_state(&psybass_output_state[out]);
+                tube_reset_output_state(&tube_output_state[out]);
                 continue;
             }
             // Psychoacoustic bass, pre-crossover (see dual-core branch above).
@@ -1089,10 +1229,19 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             } else {
                 psybass_reset_output_state(&psybass_output_state[out]);
             }
+            // Tube preamp after psybass, pre-crossover; same skip-and-reset predicate.
+            if (tb_coeffs && ((tb_mask >> out) & 1u)
+                && !matrix_mixer.outputs[out].mute
+                && !(siggen_raw_mask & (1u << out))) {
+                tube_process_output_block(tb_coeffs, &tube_output_state[out],
+                                          buf_out[out], sample_count);
+            } else {
+                tube_reset_output_state(&tube_output_state[out]);
+            }
             if (!matrix_mixer.outputs[out].mute && !(siggen_raw_mask & (1u << out))) {
                 uint8_t eq_ch = CH_OUT_1 + out;
-                if (!channel_xover_bypassed[eq_ch])
-                    xover_process_channel_block(xover_filters[eq_ch], buf_out[out], sample_count);
+                if (!output_xover_bypassed[out])
+                    xover_process_channel_block(xover_filters[out], buf_out[out], sample_count);
                 if (!channel_bypassed[eq_ch])
                     dsp_process_channel_block(filters[eq_ch], buf_out[out], sample_count, eq_ch);
             }
@@ -1131,6 +1280,9 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
             }
         }
 
+        // Output limiter, post-gain and ahead of the delay lines (limiter.h).
+        limiter_process_outputs(0, NUM_OUTPUT_CHANNELS - 1, buf_out, sample_count, 0);
+
         // Delay (all outputs use same base write index)
         if (any_delay_active) {
             for (int out = 0; out < NUM_OUTPUT_CHANNELS; out++) {
@@ -1155,23 +1307,23 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
                 int32_t a = abs(buf_out[out][i]);
                 if (a > peak) peak = a;
             }
-            global_status.peaks[CH_OUT_1 + out] = (uint16_t)(peak >> 13);
+            global_status.peaks[CH_OUT_1 + out] = peak_to_meter_q28(peak);
             if (peak > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << (CH_OUT_1 + out));
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)out, buf_out[out], sample_count);
         }
 
         // S/PDIF conversion (2 stereo pairs)
         for (int pair = 0; pair < NUM_SPDIF_INSTANCES; pair++) {
-            if (!audio_buf[pair]) continue;
             int left_ch = pair * 2;
             int right_ch = pair * 2 + 1;
             if (!matrix_mixer.outputs[left_ch].enabled && !matrix_mixer.outputs[right_ch].enabled) {
-                memset(audio_buf[pair]->buffer->bytes, 0, sample_count * 8);
+                memset(slot_stage[pair], 0, sample_count * 8);
                 continue;
             }
-            int32_t *out_ptr = (int32_t *)audio_buf[pair]->buffer->bytes;
+            int32_t *out_ptr = slot_stage[pair];
             for (uint32_t i = 0; i < sample_count; i++) {
-                out_ptr[i*2]   = clip_s24((buf_out[left_ch][i] + (1 << 5)) >> 6);
-                out_ptr[i*2+1] = clip_s24((buf_out[right_ch][i] + (1 << 5)) >> 6);
+                out_ptr[i*2]   = q28_to_s24(buf_out[left_ch][i]);
+                out_ptr[i*2+1] = q28_to_s24(buf_out[right_ch][i]);
             }
         }
 
@@ -1183,54 +1335,49 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
                 int32_t abs_sub = abs(buf_out[pdm_out][i]);
                 if (abs_sub > peak_sub) peak_sub = abs_sub;
             }
-            global_status.peaks[CH_OUT_SUB] = (uint16_t)(peak_sub >> 13);
+            global_status.peaks[CH_OUT_SUB] = peak_to_meter_q28(peak_sub);
             if (peak_sub > CLIP_THRESH_Q28) global_status.clip_flags |= (1u << CH_OUT_SUB);
-            for (uint32_t i = 0; i < sample_count; i++) {
-                pdm_push_sample(buf_out[pdm_out][i], false);
+            rta_tap(RTA_TAP_OUTPUT, (uint8_t)pdm_out, buf_out[pdm_out], sample_count);
+            if (rings_admit) {
+                for (uint32_t i = 0; i < sample_count; i++) {
+                    pdm_push_sample(buf_out[pdm_out][i], false);
+                }
             }
         } else {
             global_status.peaks[CH_OUT_SUB] = 0;
         }
 #endif
     }
+    limiter_packet_end(sample_count);
 
     // (Per-input peaks/clip are written in PASS 2, above.)
 #endif
 
 #ifdef DSPI_LOOPBACK
     // Loopback capture tap (debug build): copy slot 0's finalized, interleaved
-    // 24-bit output into the capture ring just before the buffer is handed to
-    // the output DMA.  By here slot 0 is fully written for every pipeline
-    // variant (RP2350 dual/single-core, RP2040 dual/single-core), including the
-    // silence (memset) branch.  Read-only — does not perturb inter-slot phase.
-    if (audio_buf[0]) {
-        loopback_push_slot0((const int32_t *)audio_buf[0]->buffer->bytes, sample_count);
+    // 24-bit output into the capture ring.  By here slot 0 is fully written for
+    // every pipeline variant, including the silence (memset) branch.  Gated on
+    // admission like every output, so the capture holds exactly what slot 0 plays.
+    if (rings_admit) {
+        loopback_push_slot0(slot_stage[0], sample_count);
     }
 #endif
 
-    // Return all buffers
-#if PICO_RP2350
-    for (int b = 0; b < 4; b++) {
-        if (audio_buf[b]) {
-            struct audio_buffer_pool *pool = (b == 0) ? producer_pool_1 :
-                                              (b == 1) ? producer_pool_2 :
-                                              (b == 2) ? producer_pool_3 : producer_pool_4;
-            give_audio_buffer(pool, audio_buf[b]);
-        }
-    }
+    // rings_admit was decided at the top of this function, before the PDM
+    // pushes; monotone space keeps it valid here.
+    if (rings_admit) output_rings_write_block(sample_count);
 
+#if PICO_RP2350
     // ADAT bulk output tap: in finalize_s24 mode buf_out[0..7] hold in-place
     // S24 for every pipeline variant here (see output_s24.h), and pushing
-    // AFTER the (blocking) gives keeps the ADAT ring lead bounded by the
-    // slot-0 consumer fill; see adat_output.c.  The snapshot gate keeps the
-    // push and the conversion mode consistent within the packet.
-    if (finalize_s24)
+    // AFTER the slot writes keeps the ADAT ring lead bounded by the slot-0
+    // fill; see adat_output.c.  The snapshot gate keeps the push and the
+    // conversion mode consistent within the packet.
+    if (finalize_s24 && rings_admit)
         adat_output_push_block((const out_s24_t (*)[192])buf_out, sample_count);
-#else
-    if (audio_buf[0]) give_audio_buffer(producer_pool_1, audio_buf[0]);
-    if (audio_buf[1]) give_audio_buffer(producer_pool_2, audio_buf[1]);
 #endif
 
+    rta_packet_end(sample_count);
     uint32_t packet_end = time_us_32();
 
     // Budget-based CPU metering: compare processing time against the time
@@ -1253,80 +1400,427 @@ void __not_in_flash_func(process_input_block)(uint32_t sample_count) {
 // BUFFER STATISTICS HELPERS
 // ----------------------------------------------------------------------------
 
-static uint count_pool_free(audio_buffer_pool_t *pool) {
-    uint32_t save = spin_lock_blocking(pool->free_list_spin_lock);
-    uint count = audio_buffer_list_count(pool->free_list);
-    spin_unlock(pool->free_list_spin_lock, save);
-    return count;
+// A dry episode runs from the first recovery to the next block that finds no
+// ring dry, and is judged when it ends (see output_rings_pre_give()).
+enum { RINGS_DRY_NONE, RINGS_DRY_OWED, RINGS_DRY_EXCUSED };
+static uint8_t output_rings_dry = RINGS_DRY_NONE;
+
+// Pre-give gate, once per block: (1) underrun recovery, deficit measured
+// against the worst enabled slot, one identical skip everywhere; then
+// (2) group admission, true only when EVERY enabled slot can accept the
+// WHOLE block. Space only grows between this check and the writes, so an
+// admitted block can never be partially written; a rejected block is
+// dropped uniformly before any ring (or the ADAT mirror) sees it, which
+// is what keeps wr_frames, and therefore alignment, identical across
+// slots at the writable cap.
+DSP_TIME_CRITICAL
+static bool output_rings_pre_give(uint32_t frames) {
+    uint32_t max_deficit = 0;
+    uint32_t ref_fill = UINT32_MAX;
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        int32_t deficit = 0;
+        uint32_t prewrite_fill = UINT32_MAX;
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            deficit = (int32_t)(audio_i2s_ring_consumed_frames(inst)
+                                - inst->wr_frames);
+            prewrite_fill = inst->recovery_prewrite_fill_frames;
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            deficit = (int32_t)(audio_spdif_ring_consumed_frames(inst)
+                                - inst->wr_frames);
+            prewrite_fill = inst->recovery_prewrite_fill_frames;
+        }
+        if (deficit > 0 && (uint32_t)deficit > max_deficit) {
+            max_deficit = (uint32_t)deficit;
+            ref_fill = prewrite_fill;
+        }
+    }
+    // No successful content since reset (or corrupt snapshot): there is no
+    // established PDM/content mapping to preserve. The idle pump (frames == 0)
+    // then leaves the anchor to the first real block, which can place it
+    // exactly, unless the deficit nears the signed fill range.
+    bool fresh = (ref_fill == UINT32_MAX || ref_fill > PICO_AUDIO_SPDIF_RING_FRAMES);
+    bool recover = max_deficit != 0 && !(frames == 0 && fresh && max_deficit < (1u << 24));
+    if (recover) {
+        // Sample-exact PDM/slot recovery. PDM plays the final successful
+        // block as real audio before it starts inserting zeros. Each ring
+        // writer therefore snapshots its fill BEFORE that block; deficit +
+        // pre-write fill is exactly the missing-source interval. Using the
+        // servo's post-write snapshot here would include the final real block
+        // and shift PDM against every slot by that block's frame count.
+        // No bucket rounding: recovery is exact for every input block size.
+        if (fresh) {
+            // Land the post-write fill (what the servos regulate) on the target.
+            uint32_t t = output_ring_target_frames;
+            ref_fill = t > frames ? t - frames : 0;
+        }
+        uint32_t skip = max_deficit + ref_fill;
+        for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+            if (output_types[i] == OUTPUT_TYPE_I2S) {
+                audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+                if (inst && inst->ring && inst->enabled)
+                    audio_i2s_ring_skip(inst, skip);
+            } else {
+                audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+                if (inst && inst->ring && inst->enabled)
+                    audio_spdif_ring_skip(inst, skip);
+            }
+        }
+#if PICO_RP2350
+        adat_output_on_slot_skip(skip);
+#endif
+        // An episode is an underrun only if a producer owed audio throughout.
+        // Any part in a mute window or a closed USB stream excuses it: a host
+        // stops sending a few ms before it selects alt 0.
+        extern volatile bool preset_loading;
+        bool owed = !preset_loading &&
+            (active_input_source != INPUT_SOURCE_USB || usb_audio_alt_set != 0 || siggen_running);
+        if (!owed) output_rings_dry = RINGS_DRY_EXCUSED;
+        else if (output_rings_dry == RINGS_DRY_NONE) output_rings_dry = RINGS_DRY_OWED;
+    } else if (max_deficit == 0 && frames > 0) {
+        // One count per episode, however many passes the idle pump re-anchored.
+        extern volatile int overruns;
+        if (output_rings_dry == RINGS_DRY_OWED) overruns++;
+        output_rings_dry = RINGS_DRY_NONE;
+    }
+
+    // Group admission. PDM first: while Core 1 drains its push queue, the
+    // queue must also fit the whole block, or pdm_push_sample would
+    // part-fill and offset PDM against the slots. An undrained queue (PDM
+    // held, stopped or in another core mode) is not an admission input.
+#if ENABLE_SUB
+    if (frames > 0 && matrix_mixer.outputs[NUM_OUTPUT_CHANNELS - 1].enabled &&
+        pdm_queue_is_draining() && pdm_ring_free_slots() < frames)
+        return false;
+#endif
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        int32_t fill;
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            fill = (int32_t)(inst->wr_frames - audio_i2s_ring_consumed_frames(inst));
+            if (fill < 0) fill = 0;
+            if ((uint32_t)fill + frames >
+                PICO_AUDIO_I2S_RING_FRAMES - PICO_AUDIO_I2S_ERASE_AHEAD)
+                return false;
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            fill = (int32_t)(inst->wr_frames - audio_spdif_ring_consumed_frames(inst));
+            if (fill < 0) fill = 0;
+            if ((uint32_t)fill + frames >
+                PICO_AUDIO_SPDIF_RING_FRAMES - PICO_AUDIO_SPDIF_ERASE_AHEAD)
+                return false;
+        }
+    }
+    return true;
 }
 
-static uint count_pool_prepared(audio_buffer_pool_t *pool) {
-    uint32_t save = spin_lock_blocking(pool->prepared_list_spin_lock);
-    uint count = audio_buffer_list_count(pool->prepared_list);
-    spin_unlock(pool->prepared_list_spin_lock, save);
-    return count;
+// Copy one admitted block from staging into every set-up slot ring, enabled
+// or not (a ring may be prefilling before its synchronized start).
+DSP_TIME_CRITICAL
+static void output_rings_write_block(uint32_t frames) {
+    uint32_t low = output_ring_min_prewrite;
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (!inst || !inst->ring) continue;
+            audio_i2s_ring_write_s32(inst, slot_stage[i], frames);
+            if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
+                low = inst->recovery_prewrite_fill_frames;
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (!inst || !inst->ring) continue;
+            audio_spdif_ring_write_s32(inst, slot_stage[i], frames);
+            if (inst->enabled && inst->recovery_prewrite_fill_frames < low)
+                low = inst->recovery_prewrite_fill_frames;
+        }
+    }
+    output_ring_min_prewrite = low;
+}
+
+// Idle silence pump: with no producer running (USB pause, source gaps), keep each
+// ring silent ahead of its reader so the DMA never loops stale audio. Acts only once
+// a reader has passed its writer (a higher gate sits inside the fill sawtooth). Runs
+// after every main.c pipeline_service_producer() call, blocking spins included.
+DSP_TIME_CRITICAL
+void output_rings_idle_pump(void) {
+    if (output_type_switch_in_progress) return;
+    // Re-anchor here as well as in the give path: with no gives flowing
+    // (source switch, host stream stopped) the writer must still track the
+    // reader, or the deficit grows without bound. No-op when fill >= 0.
+    (void)output_rings_pre_give(0);
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        // Signed fill: a reader-ahead deficit must ENGAGE the pump, not
+        // read as a huge unsigned fill and disarm it.
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled &&
+                (int32_t)(inst->wr_frames - audio_i2s_ring_consumed_frames(inst)) < 0)
+                audio_i2s_ring_silence_pump(inst, 192u);
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled &&
+                (int32_t)(inst->wr_frames - audio_spdif_ring_consumed_frames(inst)) < 0)
+                audio_spdif_ring_silence_pump(inst, 192u);
+        }
+    }
+}
+
+// Stamp correctly framed silence one full ring ahead of every enabled slot's
+// reader; never touches unplayed audio. Callers guarantee that no ring is
+// being written, reset or torn down meanwhile (flash prepare, stall bracket).
+DSP_TIME_CRITICAL
+void output_rings_stamp_silence_ahead(void) {
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled)
+                audio_i2s_ring_silence_pump(inst, PICO_AUDIO_I2S_RING_FRAMES);
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (inst && inst->ring && inst->enabled)
+                audio_spdif_ring_silence_pump(inst, PICO_AUDIO_SPDIF_RING_FRAMES);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// STALL BRACKET
+// ----------------------------------------------------------------------------
+// A RAM-resident timer alarm re-stamps silence ahead of every reader while the
+// main loop cannot run its idle pump, so a stalled ring never replays stale or
+// mis-framed content (current_architecture.md "Output Ring Stall Bracket").
+
+// Inside one slot ring lap at 96 kHz (5.3 ms) and half the ADAT cushion
+// (96 frames, 2 ms at 48 kHz), which the ADAT keep-alive must top up in time.
+#define OUTPUT_RINGS_STALL_PERIOD_US 1000u
+
+static int stall_alarm = -1;
+static uint stall_irq;
+static uint stall_depth;
+
+// Flash-window root (check_ram_placement.py): runs while XIP is unavailable.
+DSP_TIME_CRITICAL
+static void output_rings_stall_irq(void) {
+    timer_hw_t *t = PICO_DEFAULT_TIMER_INSTANCE();
+    t->intr = 1u << stall_alarm;
+    output_rings_stamp_silence_ahead();
+#if PICO_RP2350
+    adat_output_keepalive();
+#endif
+    t->alarm[stall_alarm] = t->timerawl + OUTPUT_RINGS_STALL_PERIOD_US;
+}
+
+void output_rings_stall_init(void) {
+    stall_alarm = hardware_alarm_claim_unused(true);
+    stall_irq = hardware_alarm_get_irq_num((uint)stall_alarm);
+    irq_set_exclusive_handler(stall_irq, output_rings_stall_irq);
+    hw_set_bits(&PICO_DEFAULT_TIMER_INSTANCE()->inte, 1u << stall_alarm);
+}
+
+// Called from the RAM-resident flash blackout.
+DSP_TIME_CRITICAL
+uint32_t output_rings_stall_nvic_mask(void) {
+    return (stall_alarm < 0) ? 0u : (1u << stall_irq);
+}
+
+void output_rings_stall_begin(void) {
+    if (stall_alarm < 0 || stall_depth++ != 0) return;
+    output_rings_stamp_silence_ahead();
+    timer_hw_t *t = PICO_DEFAULT_TIMER_INSTANCE();
+    t->alarm[stall_alarm] = t->timerawl + OUTPUT_RINGS_STALL_PERIOD_US;
+    irq_set_enabled(stall_irq, true);
+}
+
+void output_rings_stall_end(void) {
+    if (stall_alarm < 0 || stall_depth == 0 || --stall_depth != 0) return;
+    irq_set_enabled(stall_irq, false);
+    timer_hw_t *t = PICO_DEFAULT_TIMER_INSTANCE();
+    t->armed = 1u << stall_alarm;   // write-1-to-disarm
+    t->intr = 1u << stall_alarm;
+}
+
+// ----------------------------------------------------------------------------
+// SILENCE MARK
+// ----------------------------------------------------------------------------
+// Per-slot write positions latched when the mute envelope reaches zero. Every
+// frame from mark + extra on is rendered silence, so the wire is silent once
+// each reader has passed that point (main.c pipeline_fade_to_silence_poll).
+
+static uint32_t silence_mark_wr[NUM_SPDIF_INSTANCES];
+static uint32_t silence_mark_extra;
+
+void output_rings_silence_mark_arm(uint32_t extra_frames) {
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint32_t wr = 0;
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (inst && inst->ring) wr = inst->wr_frames;
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (inst && inst->ring) wr = inst->wr_frames;
+        }
+        silence_mark_wr[i] = wr;
+    }
+    silence_mark_extra = extra_frames;
+}
+
+bool output_rings_silence_mark_reached(void) {
+    for (uint i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint32_t wr, consumed;
+        if (output_types[i] == OUTPUT_TYPE_I2S) {
+            audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            wr = inst->wr_frames;
+            consumed = audio_i2s_ring_consumed_frames(inst);
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (!inst || !inst->ring || !inst->enabled) continue;
+            wr = inst->wr_frames;
+            consumed = audio_spdif_ring_consumed_frames(inst);
+        }
+        // A ring reset since arming restarted from stamped silence.
+        if ((int32_t)(wr - silence_mark_wr[i]) < 0) continue;
+        if ((int32_t)(consumed - (silence_mark_wr[i] + silence_mark_extra)) < 0)
+            return false;
+    }
+    return true;
+}
+
+#if PICO_RP2350
+DSP_TIME_CRITICAL
+int32_t output_ring_fill_signed(uint slot) {
+    if (output_types[slot] == OUTPUT_TYPE_I2S) {
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[slot];
+        if (!inst || !inst->ring || !inst->enabled) return 0;
+        return (int32_t)(inst->wr_frames - audio_i2s_ring_consumed_frames(inst));
+    }
+    audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
+    if (!inst || !inst->ring || !inst->enabled) return 0;
+    return (int32_t)(inst->wr_frames - audio_spdif_ring_consumed_frames(inst));
+}
+#endif
+
+#define SLOT_FILL_MAX_BUCKETS       SPDIF_CONSUMER_BUFFER_COUNT
+
+volatile uint32_t output_ring_drops = 0;
+volatile uint32_t output_ring_min_prewrite = UINT32_MAX;
+volatile uint32_t input_delivery_worst_gap_us = 0;
+static uint32_t input_delivery_last_us = 0;
+
+void input_delivery_mark(void) {
+    uint32_t now = time_us_32();
+    if (input_delivery_last_us && now - input_delivery_last_us > input_delivery_worst_gap_us)
+        input_delivery_worst_gap_us = now - input_delivery_last_us;
+    input_delivery_last_us = now;
+}
+
+// Live ring fill in frames for a slot; returns false when no valid reading
+// exists (type switch in progress, slot not set up).
+static bool slot_ring_fill(uint slot, uint32_t *fill_frames) {
+    if (output_type_switch_in_progress) return false;
+    if (output_types[slot] == OUTPUT_TYPE_I2S) {
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[slot];
+        if (!inst || !inst->ring) return false;
+        *fill_frames = audio_i2s_ring_fill_frames(inst);
+    } else {
+        audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
+        if (!inst || !inst->ring) return false;
+        *fill_frames = audio_spdif_ring_fill_frames(inst);
+    }
+    // Reader ahead of writer (producer idle) is a deficit, not a huge fill.
+    if ((int32_t)*fill_frames < 0) *fill_frames = 0;
+    return true;
 }
 
 void get_slot_consumer_stats(uint slot, uint *cons_free, uint *cons_prepared, uint *playing) {
-    // Output-type switches teardown/setup pools in main-loop context while USB
-    // control requests may still run in IRQ context. Avoid dereferencing pool
-    // pointers during that transition window.
-    if (output_type_switch_in_progress) {
-        *cons_free = SPDIF_CONSUMER_BUFFER_COUNT;
+    // Bucket mapping keeps REQ_GET_BUFFER_STATS byte-compatible:
+    // prepared = fill buckets, free = capacity minus fill, playing = enabled.
+    uint32_t fill;
+    if (!slot_ring_fill(slot, &fill)) {
+        *cons_free = output_type_switch_in_progress ? SLOT_FILL_MAX_BUCKETS : 0;
         *cons_prepared = 0;
         *playing = 0;
         return;
     }
-
+    uint buckets = fill / SLOT_FILL_FRAMES_PER_BUCKET;
+    if (buckets > SLOT_FILL_MAX_BUCKETS) buckets = SLOT_FILL_MAX_BUCKETS;
+    *cons_prepared = buckets;
+    *cons_free = SLOT_FILL_MAX_BUCKETS - buckets;
     if (output_types[slot] == OUTPUT_TYPE_I2S) {
-        audio_i2s_instance_t *inst = i2s_instance_ptrs[slot];
-        if (!inst || !inst->consumer_pool) {
-            *cons_free = 0;
-            *cons_prepared = 0;
-            *playing = 0;
-            return;
-        }
-        *cons_free = count_pool_free(inst->consumer_pool);
-        *cons_prepared = count_pool_prepared(inst->consumer_pool);
-        *playing = (inst->playing_buffer != NULL) ? 1 : 0;
+        *playing = (i2s_instance_ptrs[slot] && i2s_instance_ptrs[slot]->enabled) ? 1 : 0;
     } else {
-        audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
-        if (!inst || !inst->consumer_pool) {
-            *cons_free = 0;
-            *cons_prepared = 0;
-            *playing = 0;
-            return;
-        }
-        *cons_free = count_pool_free(inst->consumer_pool);
-        *cons_prepared = count_pool_prepared(inst->consumer_pool);
-        *playing = (inst->playing_buffer != NULL) ? 1 : 0;
+        *playing = (spdif_instance_ptrs[slot] && spdif_instance_ptrs[slot]->enabled) ? 1 : 0;
     }
 }
 
 DSP_TIME_CRITICAL
 uint get_slot_consumer_fill(uint slot) {
-    // See get_slot_consumer_stats(): never touch per-slot pools while a type
-    // switch is mutating ownership/state.
-    if (output_type_switch_in_progress) {
-        return 0;
+    // Bucket units (0..16): the legacy scale of REQ_GET_BUFFER_STATS.
+    uint32_t fill;
+    if (!slot_ring_fill(slot, &fill)) return 0;
+    uint buckets = fill / SLOT_FILL_FRAMES_PER_BUCKET;
+    return (buckets > SLOT_FILL_MAX_BUCKETS) ? SLOT_FILL_MAX_BUCKETS : buckets;
+}
+
+// Live ring fill in frames for the vendor stats path (sample-granular).
+// Returns false when no valid reading exists.
+bool get_slot_consumer_fill_frames(uint slot, uint32_t *frames) {
+    return slot_ring_fill(slot, frames);
+}
+
+bool slot_fill_at_target(uint slot) {
+    uint32_t fill;
+    return slot_ring_fill(slot, &fill) && fill >= output_ring_target_frames;
+}
+
+DSP_TIME_CRITICAL
+uint32_t producer_block_bounds(uint32_t *min_frames) {
+    uint32_t max = output_ring_block_cap;
+    bool running;
+    if (output_types[0] == OUTPUT_TYPE_I2S) {
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[0];
+        running = !inst || inst->enabled;
+    } else {
+        audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
+        running = !inst || inst->enabled;
     }
+    uint32_t fill;
+    if (!running && slot_ring_fill(0, &fill)) {
+        uint32_t room = fill < output_ring_target_frames ? output_ring_target_frames - fill : 0;
+        if (room < max) max = room;
+    }
+    *min_frames = input_batch_frames < max ? input_batch_frames : max;
+    return max;
+}
 
-    uint cons_free = SPDIF_CONSUMER_BUFFER_COUNT;
+// Fractional fill for the clock servo, in bucket units, from the ring's
+// cumulative-count snapshot pair: produced and consumed frame totals are
+// latched together at the end of each block write, so the measurement is
+// taken at a constant production phase and the block-arrival sawtooth
+// never enters it. Negative = no valid reading this tick.
+DSP_TIME_CRITICAL
+float get_slot_consumer_fill_frac(uint slot) {
+    if (output_type_switch_in_progress) return -1.0f;
 
+    uint32_t produced, consumed;
     if (output_types[slot] == OUTPUT_TYPE_I2S) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[slot];
-        if (inst && inst->consumer_pool) {
-            cons_free = count_pool_free(inst->consumer_pool);
-        }
+        if (!inst || !inst->ring) return -1.0f;
+        produced = inst->snap_produced_frames;
+        consumed = inst->snap_consumed_frames;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[slot];
-        if (inst && inst->consumer_pool) {
-            cons_free = count_pool_free(inst->consumer_pool);
-        }
+        if (!inst || !inst->ring) return -1.0f;
+        produced = inst->snap_produced_frames;
+        consumed = inst->snap_consumed_frames;
     }
-
-    if (cons_free > SPDIF_CONSUMER_BUFFER_COUNT) cons_free = SPDIF_CONSUMER_BUFFER_COUNT;
-    return SPDIF_CONSUMER_BUFFER_COUNT - cons_free;
+    return (float)(int32_t)(produced - consumed) *
+           (1.0f / (float)SLOT_FILL_FRAMES_PER_BUCKET);
 }
 
 // Servo-critical: update slot-0 fill every packet with minimal work.
@@ -1335,6 +1829,10 @@ static inline void update_slot0_fill_fast(void) {
 }
 
 void reset_buffer_watermarks(void) {
+    output_ring_min_prewrite = UINT32_MAX;
+    input_delivery_worst_gap_us = 0;
+    input_delivery_last_us = 0;
+    usb_audio_worst_packet_gap_us = 0;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         spdif_consumer_min_fill_pct[i] = 100;
         spdif_consumer_max_fill_pct[i] = 0;
@@ -1377,7 +1875,7 @@ static void update_buffer_watermarks(void) {
 // would call it and the outputs would drain to silence, so the main loop
 // calls this pump instead.  It feeds zero-input blocks, paced by the slot-0
 // consumer fill level (the same signal the USB feedback servo and the SPDIF
-// prefill logic use), topping up to half-full.  Every block goes through the
+// prefill logic use), topping up to the target fill.  Every block goes through the
 // full pipeline, so inter-slot alignment and the delay-line write index
 // advance exactly as they do for a real input source.
 void siggen_pump(void) {
@@ -1385,7 +1883,7 @@ void siggen_pump(void) {
 
     // Never pump while the pipeline is owned by someone else: an input
     // source actively delivering blocks, a pending source change, an output
-    // type switch mutating the pools, or a flash operation (preset mute).
+    // type switch rebuilding the slots, or a flash operation (preset mute).
     //
     // preset_loading needs care: it is only ever cleared by the block path
     // consuming preset_mute_counter (preset_mute_gain_step), which needs
@@ -1400,8 +1898,9 @@ void siggen_pump(void) {
     // doubles as the lock-acquisition / prefill handshake signal
     // (main-loop SPDIF/I2S blocks) and must not be consumed by the pump.
     if (preset_loading && active_input_source != INPUT_SOURCE_USB) return;
+    // No slot instance yet means usb_sound_card_init() has not run.
     if (input_source_change_pending ||
-        output_type_switch_in_progress || producer_pool_1 == NULL)
+        output_type_switch_in_progress || spdif_instance_ptrs[0] == NULL)
         return;
     bool streaming =
         (active_input_source == INPUT_SOURCE_USB && usb_audio_stream_active()) ||
@@ -1412,13 +1911,15 @@ void siggen_pump(void) {
     if (streaming) return;
 
     // Bounded top-up per call to keep the main loop responsive; the loop
-    // spins fast enough to sustain any supported rate.
+    // spins fast enough to sustain any supported rate.  Blocks stay within
+    // the producer cap, or the fill overshoots the target by a whole block.
+    const uint32_t n = output_ring_block_cap;
     for (int b = 0; b < 2; b++) {
-        if (get_slot_consumer_fill(0) >= SPDIF_CONSUMER_BUFFER_COUNT / 2)
+        if (slot_fill_at_target(0))
             break;
         int n_in = active_input_channel_count();
         for (int k = 0; k < n_in; k++)
-            memset(input_bufs[k], 0, AUDIO_BUFFER_SAMPLES * sizeof(input_bufs[0][0]));
-        process_input_block(AUDIO_BUFFER_SAMPLES);
+            memset(input_bufs[k], 0, n * sizeof(input_bufs[0][0]));
+        process_input_block(n);
     }
 }

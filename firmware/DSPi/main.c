@@ -19,7 +19,13 @@
 #include "config.h"
 #include "audio_input.h"
 #include "audio_pipeline.h"
+#include "output_latency.h"
+#include "input_source_names.h"
+#include "loop_prof.h"   // DSPI_LOOP_PROF section marks (empty otherwise)
+#include "bg_job.h"
 #include "spdif_input.h"
+#include "soft_vcxo.h"
+#include "clock_diag.h"
 #include "i2s_input.h"
 #include "spdif_rx.h"
 #include "lg_sound_sync.h"
@@ -31,8 +37,12 @@
 #include "pico/audio_i2s_multi.h"
 #include "adat_output.h"
 #include "adat_input.h"
+#include "input_servo.h"
 #include "pdm_generator.h"
 #include "siggen.h"
+#include "rta.h"
+#include "tube.h"
+#include "limiter.h"
 #include "upmix.h"
 #include "usb_audio.h"
 #include "notify.h"
@@ -47,6 +57,12 @@
 #include "usb_feedback_controller.h"
 #include "usb_descriptors.h"
 #include "tusb.h"
+#include "pico/binary_info.h"
+#include "build_info.h"
+
+// Same stamp REQ_GET_BUILD_INFO reports, embedded in the UF2's binary info
+// so `picotool info` can identify a build file or a BOOTSEL-mode device.
+bi_decl(bi_program_version_string(BUILD_GIT_DESCRIBE));
 
 // ----------------------------------------------------------------------------
 // GLOBAL DEFINITIONS
@@ -75,15 +91,12 @@ volatile uint32_t pdm_ring_overruns = 0;   // Core 0 couldn't push (ring full)
 volatile uint32_t pdm_ring_underruns = 0;  // Core 1 needed sample but ring empty
 volatile uint32_t pdm_dma_overruns = 0;    // Core 1 write caught up to DMA read
 volatile uint32_t pdm_dma_underruns = 0;   // Core 1 write fell behind DMA read
-volatile uint32_t spdif_overruns = 0;      // USB callback couldn't get buffer (pool full)
 volatile uint32_t spdif_underruns = 0;     // USB packet gap > 2ms (consumer likely starved)
 volatile uint32_t usb_audio_packets = 0;   // Debug: count of USB audio packets received
 volatile uint32_t usb_audio_alt_set = 0;   // Debug: last alt setting selected
 volatile uint32_t usb_audio_mounted = 0;   // Debug: audio mounted state
 static volatile uint8_t clock_176mhz = 0;
 
-#include "pico/audio.h"
-extern struct audio_format audio_format_48k;
 extern MatrixMixer matrix_mixer;
 
 // Volume Leveller globals (defined in usb_audio.c)
@@ -123,27 +136,21 @@ static bool i2s_input_should_be_master(void) {
     return true;
 }
 
-// Rewrite every SPDIF-type slot's PIO divider to nominal for the given rate.
-// The input clock servos (SPDIF input, I2S slave) trim these SMs directly and
-// never update the library's inst->freq bookkeeping, so the library's lazy
-// wrap_consumer_take update is blind to the trim and won't fire when the
-// pipeline rate value is unchanged; without an explicit restore the trim
-// outlives its servo.  That matters beyond an off-nominal carrier: ADAT
-// resyncs to nominal inside complete_pipeline_reset()/enable_outputs_in_sync()
-// (the input servo dividers read 0 once the input is stopped), and a
-// nominal-ADAT vs trimmed-SPDIF split makes ADAT drift against the slots it
-// mirrors, eroding its alignment cushion until the slip machinery forces a
-// resync.  All SPDIF slots get the same value, so inter-slot alignment is
-// unaffected.  I2S-type slots are excluded: their SMs run other programs
-// (extclk slots at divider 1.0) and are rebuilt by their own paths.
-static void restore_nominal_spdif_dividers(uint32_t sample_freq) {
+// Program every set-up S/PDIF slot SM and MCK at the nominal divider for the
+// rate (I2S slots are retuned by audio_i2s_update_all_frequencies). Output
+// dividers are never trimmed, so only a rate change needs this; a synchronized
+// restart must follow.
+static void apply_nominal_output_rate(uint32_t sample_freq) {
     extern uint8_t output_types[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
+    extern bool i2s_mck_enabled;
+    extern uint16_t i2s_mck_multiplier;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (output_types[i] == OUTPUT_TYPE_SPDIF && spdif_instance_ptrs[i]) {
-            audio_spdif_apply_pio_frequency(spdif_instance_ptrs[i], sample_freq);
-        }
+        if (output_types[i] == OUTPUT_TYPE_I2S) continue;
+        audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+        if (inst && inst->ring) audio_spdif_apply_pio_frequency(inst, sample_freq);
     }
+    if (i2s_mck_enabled) audio_i2s_mck_update_frequency(sample_freq, i2s_mck_multiplier);
 }
 
 // defer_output_to_input_prefill: when true, the caller's input prefill handshake
@@ -158,7 +165,7 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
 
     // Engage mute and wait for Core 1 EQ worker to drain before touching
     // filter coefficients or PIO dividers. Without this bracket, old-rate
-    // consumer-pool buffers would play at the new PIO bit-clock for ~16ms
+    // audio still in the slot rings would play at the new PIO bit-clock
     // (audible pitch shift + resync click).
     prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
 
@@ -172,14 +179,18 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
         i2s_input_stop();
     }
 
-    // Update the audio format so pico_audio_spdif can update the PIO divider
-    audio_format_48k.sample_freq = new_freq;
+    // Slots set up from here on (type switches) start at the new rate.
+    output_rate_hz = new_freq;
+    // The latency target and input batch are in frames, so they follow the
+    // rate; before the filter recompute below, which derives the sub alignment.
+    output_latency_apply(new_freq, active_input_source);
 
     // Keep the global rate coherent for device-initiated changes (SPDIF
     // lock, I2S rate select). The USB host path already wrote it; for the
     // other sources everything downstream (loudness/crossfeed/leveller
     // recompute handlers, REQ_GET_STATUS) reads audio_state.freq.
     audio_state.freq = new_freq;
+    rta_restart();
 
 #if PICO_RP2350
     // RP2350: 307.2MHz fixed (VCO 1536 / 5 / 1) — no clock switching
@@ -202,6 +213,9 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
     crossfeed_update_pending = true;  // Recalculate crossfeed coefficients for new sample rate
     leveller_update_pending = true;   // Recalculate leveller coefficients for new sample rate
     psybass_update_pending = true;    // Recalculate psybass coefficients for new sample rate
+    subharm_update_pending = true;    // Recalculate subharm coefficients for new sample rate
+    tube_update_pending = true;       // Recalculate tube coefficients for new sample rate
+    limiter_update_pending = true;    // Release coefficients depend on the rate
 #if PICO_RP2350
     upmix_update_pending = true;      // Recalculate upmixer coefficients for new sample rate
 #endif
@@ -218,39 +232,20 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
     adat_input_on_rate_change(new_freq);
 #endif
 
-    // Atomically update all I2S instances and restart in sync (avoids brief
-    // master/slave divider mismatch from lazy per-instance callbacks)
+    // Atomically update all I2S instances and restart in sync, so master and
+    // slave SMs never run at different dividers.
     audio_i2s_update_all_frequencies(new_freq);
 
-    // SPDIF TX dividers: restore nominal eagerly, even when new_freq equals
-    // the old rate.  The library's lazy update is gated on a rate mismatch
-    // against inst->freq, which an input clock servo's trim never creates,
-    // so an equal-rate call through here (e.g. a source switch away from a
-    // servoed input) would otherwise leave the trim in place.  The mute
-    // bracket above covers the write, and complete_pipeline_reset() (or the
-    // caller's prefill block) drains and restarts in sync afterwards.
-    restore_nominal_spdif_dividers(new_freq);
+    // S/PDIF slot dividers and MCK at the new rate. complete_pipeline_reset()
+    // (or the caller's prefill block) restarts in sync afterwards.
+    apply_nominal_output_rate(new_freq);
 
-    // Update MCK frequency for new sample rate (if enabled).  No per-rate
-    // multiplier sanitization — CLK_GPOUTn handles every Fs × multiplier
-    // combination this firmware supports.
-    extern bool i2s_mck_enabled;
-    extern uint16_t i2s_mck_multiplier;
-    if (i2s_mck_enabled) {
-        audio_i2s_mck_update_frequency(new_freq, i2s_mck_multiplier);
-    }
-
-    // Drain all consumer pools (old-rate audio) and restart outputs in sync
-    // at the new PIO divider. The SPDIF wrap_consumer_take path would
-    // otherwise update the divider lazily mid-stream with old-rate audio
-    // still queued in each consumer pool.
+    // Reset the output rings (old-rate audio) and restart outputs in sync at
+    // the new PIO divider.
     //
-    // Exception: if the SPDIF lock-acquisition block is currently prefilling
-    // the pools (spdif_prefilling == true), complete_pipeline_reset() would
-    // drain the half-filled pools and re-enable outputs against an empty
-    // pool — the exact underrun/pop the prefill handshake exists to prevent.
-    // Let the prefill block's own enable_outputs_in_sync() restart outputs
-    // when the 50 % fill threshold is reached instead.
+    // Exception: while the SPDIF lock-acquisition block is prefilling the
+    // rings (spdif_prefilling), a reset here would discard that prefill; its
+    // own enable_outputs_in_sync() restarts the outputs at the fill threshold.
     //
     // Likewise skip when the eventual input is I2S (defer_output_to_input_prefill):
     // the main-loop I2S prefill block will drain, re-enable in sync, and own the
@@ -275,8 +270,8 @@ static void perform_rate_change(uint32_t new_freq, bool defer_output_to_input_pr
 // and set active_input_source = INPUT_SOURCE_I2S. This applies the selected
 // rate and MCK, starts the input, and deliberately does NOT enable outputs:
 // it leaves preset_loading set so the main-loop I2S block drains the outputs,
-// fills the consumer pools to 50%, and starts them in sync (mirroring the
-// SPDIF lock-acquisition prefill, minus the lock wait).
+// prefills the rings to the target fill, and starts them in sync (mirroring the SPDIF
+// lock-acquisition prefill, minus the lock wait).
 //
 // When the selected rate differs from the live pipeline rate, perform_rate_change
 // is used: it must run its full reset so SPDIF TX dividers are reprogrammed
@@ -308,41 +303,15 @@ static void i2s_input_bringup_prefill(void) {
     i2s_input_start(master);
 }
 
-// Reset an SPDIF instance's software queue state so it can restart in phase with
-// other SPDIF instances after output-type switching.
+// Reset an SPDIF instance's ring state so it can restart in phase with the
+// other output slots after a drain (DMA must already be stopped). The ring
+// reset also restarts IEC 60958 block framing from frame 0.
 static void spdif_reset_consumer_pipeline(audio_spdif_instance_t *inst) {
-    // Return any partially filled producer->consumer staging buffer.
-    if (inst->connection.current_consumer_buffer) {
-        queue_free_audio_buffer(inst->consumer_pool, inst->connection.current_consumer_buffer);
-        inst->connection.current_consumer_buffer = NULL;
-    }
-    inst->connection.current_consumer_buffer_pos = 0;
-
-    // Drain prepared buffers back to free so we don't resume with stale backlog.
-    for (;;) {
-        audio_buffer_t *ab = get_full_audio_buffer(inst->consumer_pool, false);
-        if (!ab) break;
-        queue_free_audio_buffer(inst->consumer_pool, ab);
-    }
-
-    // Restart IEC60958 block framing from position 0 on next DMA prime.
-    inst->subframe_position = 0;
+    audio_spdif_ring_reset(inst);
 }
 
 static void i2s_reset_consumer_pipeline(audio_i2s_instance_t *inst) {
-    // Return any partially filled producer->consumer staging buffer.
-    if (inst->connection.current_consumer_buffer) {
-        queue_free_audio_buffer(inst->consumer_pool, inst->connection.current_consumer_buffer);
-        inst->connection.current_consumer_buffer = NULL;
-    }
-    inst->connection.current_consumer_buffer_pos = 0;
-
-    // Drain prepared buffers back to free so we don't resume with stale backlog.
-    for (;;) {
-        audio_buffer_t *ab = get_full_audio_buffer(inst->consumer_pool, false);
-        if (!ab) break;
-        queue_free_audio_buffer(inst->consumer_pool, ab);
-    }
+    audio_i2s_ring_reset(inst);
 }
 
 // Forward declarations (defined later in this file)
@@ -353,11 +322,11 @@ static void drain_and_disable_outputs(void);
 static void enable_outputs_in_sync(void);
 static uint32_t samples_for_duration_ms(uint32_t sample_rate_hz, uint32_t duration_ms);
 
-// SPDIF input prefill: outputs disabled while consumer buffers fill to 50%
+// SPDIF input prefill: outputs disabled while the slot rings fill to the target
 static bool spdif_prefilling = false;
 
-// I2S input prefill: same handshake as SPDIF (drain outputs, fill consumer
-// pools to 50%, then enable in sync) but with no lock wait, since the I2S
+// I2S input prefill: same handshake as SPDIF (drain outputs, fill the slot
+// rings to the target, then enable in sync) but with no lock wait, since the I2S
 // input is synchronous to our own clock domain and runs as soon as started.
 // Cleared by prepare_pipeline_reset() so every disruptive op restarts the
 // handshake cleanly. Driven by the main-loop I2S block.
@@ -368,31 +337,96 @@ static bool i2s_prefilling = false;
 // prepare_pipeline_reset(). Driven by the main-loop ADAT block (RP2350).
 static bool adat_prefilling = false;
 
+// Input receiver exclusivity: at most one receiver may run, and only the one
+// the source in `keep` owns (INPUT_SOURCE_*, or 0xFF for none).  Stops every
+// other running receiver; each stop is a no-op when already inactive.  A
+// stranded receiver would keep writing a buffer the arena handed to another
+// input.  Only the deferred switch handler may write active_input_source.
+static void stop_foreign_input_receivers(uint8_t keep) {
+    if (!input_source_is_spdif(keep) &&
+        spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
+        spdif_input_stop();
+        spdif_prefilling = false;
+    }
+    if (keep != INPUT_SOURCE_I2S &&
+        i2s_input_get_state() != I2S_INPUT_INACTIVE) {
+        i2s_input_stop();
+        i2s_prefilling = false;
+    }
+#if PICO_RP2350
+    if (keep != INPUT_SOURCE_ADAT && adat_input_is_running()) {
+        adat_input_stop();
+        adat_prefilling = false;
+    }
+#endif
+}
+
+// Hardware data pin of slot i's live instance, or 0xFF if the slot is not set up.
+static uint8_t live_slot_data_pin(int i) {
+    extern uint8_t output_types[];
+    extern audio_spdif_instance_t *spdif_instance_ptrs[];
+    extern audio_i2s_instance_t *i2s_instance_ptrs[];
+    if (output_types[i] == OUTPUT_TYPE_I2S) {
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+        return (inst && inst->ring) ? inst->data_pin : 0xFF;
+    }
+    audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+    return (inst && inst->ring) ? (uint8_t)inst->pin : 0xFF;
+}
+
+// Release a slot-owned pin to high-Z.  Skips a pad another subsystem has since
+// muxed to itself (e.g. the DAC hardware-mute GPIO a bulk SET just claimed).
+static void release_slot_gpio(uint pin) {
+    if (gpio_get_function(pin) != (gpio_function_t)pio_get_funcsel(PICO_AUDIO_SPDIF_PIO)) return;
+    gpio_set_function(pin, GPIO_FUNC_NULL);
+    gpio_set_dir(pin, GPIO_IN);
+}
+
+// MCK runs only when locally clocked and something uses I2S (an output slot or
+// the input); one rule for every path so a restore can't start a stray MCK.
+static void apply_mck_policy(void) {
+    extern uint8_t output_types[];
+    extern uint8_t  i2s_mck_pin;
+    extern bool     i2s_mck_enabled;
+    extern uint16_t i2s_mck_multiplier;
+    bool any_i2s = (active_input_source == INPUT_SOURCE_I2S);
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
+        if (output_types[i] == OUTPUT_TYPE_I2S) any_i2s = true;
+    audio_i2s_mck_apply_state(i2s_mck_pin,
+                              !i2s_slave_mode_active() && any_i2s && i2s_mck_enabled,
+                              audio_state.freq, i2s_mck_multiplier);
+}
+
+#if ENABLE_SUB
+// Take PDM's SM/DMA from Core 1 for a pin move.  The handshake can stall the
+// main loop for up to PDM_HOLD_TIMEOUT_US, so the slot rings are held silent
+// meanwhile.
+static bool pdm_hold_for_pin_move(void) {
+    output_rings_stall_begin();
+    bool held = pdm_hold_hw(PDM_HOLD_TIMEOUT_US);
+    output_rings_stall_end();
+    return held;
+}
+#endif
+
 // ---------------------------------------------------------------------------
-// process_type_switches — unified output type transition handler
+// process_type_switches: the unified output transition
 //
-// Handles any combination of SPDIF↔I2S slot changes atomically with correct
-// I2S master/slave election.  Used by three callers:
-//   1. Vendor command (output_type_change_mask from USB ISR)
-//   2. Boot (slots loaded from preset that need I2S)
-//   3. Preset load (slots whose type differs between old and new preset)
+// Brings the live outputs to the configured state (types, I2S clocking, slot
+// data pins, MCK pin, PDM pin) in one muted transition with a synchronized
+// restart.  Ordering and pin-ownership rules: Documentation/current_architecture.md
+// "Runtime Reconfiguration".  Returns false (no disruption) if nothing differs.
 //
-// Two-pass approach:
-//   Pass 1: Teardown all outgoing types (I2S→SPDIF or SPDIF→I2S transitions)
-//   Pass 2: Setup new types with master election, then restart all in sync
-//
-// change_mask: bitmask of slots that need a type change (bit N = slot N)
+// change_mask: bitmask of slots whose type may change (bit N = slot N)
 // new_types[]: desired output type per slot (only slots in change_mask are read)
 // ---------------------------------------------------------------------------
-static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]) {
-    if (change_mask == 0) return;
+static bool process_type_switches(uint8_t change_mask, const uint8_t new_types[]) {
+    if (change_mask == 0) return false;
 
     extern uint8_t output_types[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
     extern audio_i2s_instance_t *i2s_instance_ptrs[];
     extern uint8_t output_pins[];
-    extern struct audio_buffer_pool *producer_pools[];
-    extern struct audio_buffer_pool *slot_consumer_pools[];  // shared per-slot static pools
     extern bool i2s_mck_enabled;
     extern uint16_t i2s_mck_multiplier;
 
@@ -426,7 +460,21 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
         }
     }
 
-    bool any_change = false;
+    // S/PDIF encoder selection (PIO0 instruction budget): the 16-slot PIO
+    // biphase encoder cannot share the block with the I2S external-clock
+    // program, so slave-clocked I2S slots force the software encoder. A flip
+    // rebuilds every S/PDIF slot, since the ring word format follows the program.
+    bool target_any_i2s = false;
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (target_types[i] == OUTPUT_TYPE_I2S) target_any_i2s = true;
+    }
+    const bool want_pio_spdif = !(want_extclk && target_any_i2s);
+    audio_spdif_select_encoder(PICO_AUDIO_SPDIF_PIO, want_pio_spdif);
+    const int loaded_spdif = audio_spdif_loaded_encoder(PICO_AUDIO_SPDIF_PIO);
+    const bool spdif_encoder_flip =
+        (loaded_spdif >= 0) && ((loaded_spdif != 0) != want_pio_spdif);
+
+    bool any_change = spdif_encoder_flip;
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (target_types[i] != current_types[i]) {
             any_change = true;
@@ -444,7 +492,7 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
         for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
             if (target_types[i] != OUTPUT_TYPE_I2S) continue;
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (!inst || !inst->consumer_pool) continue;
+            if (!inst || !inst->ring) continue;
             if (inst->external_clock != want_extclk ||
                 inst->clock_master != (i == target_master_slot) ||
                 inst->clock_pin_base != i2s_effective_bck_pin()) {
@@ -453,7 +501,22 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
             }
         }
     }
-    if (!any_change) return;
+    // Restores can also move a slot's data pin, the MCK pin or the PDM pin.
+    for (int i = 0; i < NUM_SPDIF_INSTANCES && !any_change; i++) {
+        uint8_t live = live_slot_data_pin(i);
+        if (live != 0xFF && live != output_pins[i]) any_change = true;
+    }
+    // A stopped MCK or PDM moves as bookkeeping, so only a running one forces
+    // the transition; if it runs anyway, both still move in its middle step.
+    const uint8_t live_mck_pin = audio_i2s_mck_get_pin();
+    const bool mck_pin_moves = (live_mck_pin != 0xFF && live_mck_pin != i2s_mck_pin &&
+                                audio_i2s_mck_is_enabled());
+    if (mck_pin_moves) any_change = true;
+#if ENABLE_SUB
+    const bool pdm_pin_moves = pdm_pin_needs_move(output_pins[NUM_PIN_OUTPUTS - 1]);
+    if (pdm_pin_moves && (pdm_enabled || pdm_hw_is_active())) any_change = true;
+#endif
+    if (!any_change) return false;
 
     // Fade the outputs to silence BEFORE masking the USB IRQ below.  The fade
     // needs the producer to keep delivering packets; once the IRQ is off the
@@ -462,6 +525,13 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     // every real caller: the vendor path pre-gates on pipeline_reset_ready(),
     // preset load has already settled, and boot has no producer.
     pipeline_settle_to_silence();
+
+#if ENABLE_SUB
+    // PDM's SM/DMA belong to Core 1 while it runs; take them with an explicit
+    // acknowledgement (its ~21 ms fade-out) before the USB IRQ is masked below.
+    // On timeout the PDM pin stays put.
+    const bool pdm_held = pdm_pin_moves && pdm_hold_for_pin_move();
+#endif
 
     output_type_switch_in_progress = true;
     __dmb();
@@ -477,20 +547,18 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     // wait it out so the teardown below never stops clocks before the DAC's
     // analog ramp.  Instant for every pre-gated caller (hold already
     // elapsed), so existing paths are unaffected.
+    output_rings_stall_begin();
     while (!dac_hw_mute_hold_elapsed()) tight_loop_contents();
+    output_rings_stall_end();
 
-    // Suspend SPDIF RX across the type-switch window.  The DMA IRQ disable
-    // below kills DMA_IRQ_1 servicing (which RX shares with SPDIF TX), and
-    // the alarm-pool decode-timeout alarms in pico_spdif_rx use a separate
-    // timer IRQ that can fire mid-transition and access PIO/DMA state we
-    // are mutating.  Stop cleanly here; restart at the end if it was running.
-    // If a caller already stopped RX (e.g. preset_load_pending across the
-    // flash blackout), state==INACTIVE and we leave it that way — caller
-    // is responsible for restart.
+    // Suspend SPDIF RX across the type-switch window: its decode-timeout
+    // alarms can fire mid-transition and touch PIO/DMA state being mutated.
+    // Restart at the end if it was running; a caller that already stopped it
+    // (state INACTIVE) owns the restart.
     bool rx_was_running = (input_source_is_spdif(active_input_source) &&
                            spdif_input_get_state() != SPDIF_INPUT_INACTIVE);
     if (rx_was_running) {
-        spdif_input_stop();
+        spdif_input_suspend();
         spdif_prefilling = false;
     }
 
@@ -503,45 +571,70 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
         i2s_input_stop();
     }
 
-    // Prevent DMA IRQ handlers from touching registries while we teardown/setup
-    // instances and mutate hardware ownership.
-    const uint spdif_dma_irq_num = DMA_IRQ_0 + PICO_AUDIO_SPDIF_DMA_IRQ;
-    const uint i2s_dma_irq_num = DMA_IRQ_0 + PICO_AUDIO_I2S_DMA_IRQ;
-    irq_set_enabled(spdif_dma_irq_num, false);
-    if (i2s_dma_irq_num != spdif_dma_irq_num) {
-        irq_set_enabled(i2s_dma_irq_num, false);
-    }
-
     // Quiesce ALL currently active outputs before any teardown/setup work.
     // Type switching can repurpose SMs/channels and master-clock ownership;
     // doing that while other slots still run DMA/PIO is unsafe and can crash.
+    // (Ring path: set_enabled(false) stops the SM and its free-running DMA.)
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (current_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (!inst || !inst->consumer_pool) continue;
+            if (!inst || !inst->ring) continue;
+            if (inst->enabled) audio_i2s_set_enabled(inst, false);
+        } else {
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (!inst || !inst->ring) continue;
+            if (inst->enabled) audio_spdif_set_enabled(inst, false);
+        }
+    }
+
+#if PICO_RP2350
+    adat_output_release_moving_pin();
+#endif
+
+    // ---- Release stage: every outgoing slot pin is freed before any pin is
+    // claimed.  Teardowns release their own pins, so all of them run here too;
+    // setup and attach_pin only claim. ----
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        uint8_t live = live_slot_data_pin(i);
+        if (live != 0xFF && live != output_pins[i]) release_slot_gpio(live);
+        if (current_types[i] != OUTPUT_TYPE_I2S) continue;
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+        if (!inst || !inst->ring || !inst->clock_master) continue;
+        bool clocks_kept = (target_master_slot >= 0 &&
+                            inst->clock_pin_base == i2s_effective_bck_pin());
+        if (!clocks_kept) {
+            release_slot_gpio(inst->clock_pin_base);
+            release_slot_gpio(inst->clock_pin_base + 1);
+        }
+    }
+
+    // Same-type I2S slots whose clocking changed are rebuilt: tear them down now.
+    bool i2s_rebuild[NUM_SPDIF_INSTANCES] = {false};
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+        if (current_types[i] != OUTPUT_TYPE_I2S || target_types[i] != OUTPUT_TYPE_I2S) continue;
+        audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
+        if (!inst->ring || inst->clock_master != (i == target_master_slot) ||
+            inst->external_clock != want_extclk ||
+            inst->clock_pin_base != i2s_effective_bck_pin()) {
             if (inst->enabled) {
                 audio_i2s_set_enabled(inst, false);
             }
-            dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-            dma_channel_abort(inst->dma_channel);
-            if (inst->playing_buffer) {
-                give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-                inst->playing_buffer = NULL;
-            }
-            dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-        } else {
+            audio_i2s_teardown(inst);
+            i2s_rebuild[i] = true;
+        }
+    }
+
+    // Encoder flip: staying S/PDIF slots are torn down too and re-set-up in
+    // Pass 2 (the last teardown releases the block's program).  Retyped slots
+    // already pass through teardown/setup below.
+    bool spdif_rebuild[NUM_SPDIF_INSTANCES] = {false};
+    if (spdif_encoder_flip) {
+        for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
+            if (current_types[i] == OUTPUT_TYPE_I2S || target_types[i] == OUTPUT_TYPE_I2S) continue;
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (!inst || !inst->consumer_pool) continue;
-            if (inst->enabled) {
-                audio_spdif_set_enabled(inst, false);
-            }
-            dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-            dma_channel_abort(inst->dma_channel);
-            if (inst->playing_buffer) {
-                give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-                inst->playing_buffer = NULL;
-            }
-            dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
+            if (!inst || !inst->ring) continue;
+            audio_spdif_teardown(inst);
+            spdif_rebuild[i] = true;
         }
     }
 
@@ -563,6 +656,15 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
         }
     }
 
+    // ---- Single-owner pins: MCK and PDM release their old pin and claim the
+    // new one here, after every slot release and before any slot claim. ----
+    if (mck_pin_moves) {
+        audio_i2s_mck_apply_state(i2s_mck_pin, false, audio_state.freq, i2s_mck_multiplier);
+    }
+#if ENABLE_SUB
+    if (pdm_held) pdm_change_pin(output_pins[NUM_PIN_OUTPUTS - 1]);
+#endif
+
     // ---- Pass 2: Setup final types and enforce deterministic master/slave roles ----
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         bool had_i2s = (current_types[i] == OUTPUT_TYPE_I2S);
@@ -570,22 +672,13 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
 
         if (want_i2s) {
             bool want_master = (i == target_master_slot);
-            bool need_rebuild = !had_i2s;
+            bool need_rebuild = !had_i2s || i2s_rebuild[i];
 
-            if (had_i2s) {
+            if (!need_rebuild) {
                 audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-                if (!inst->consumer_pool || inst->clock_master != want_master ||
-                    inst->external_clock != want_extclk ||
-                    inst->clock_pin_base != i2s_effective_bck_pin()) {
-                    if (inst->enabled) {
-                        audio_i2s_set_enabled(inst, false);
-                    }
-                    audio_i2s_teardown(inst);
-                    need_rebuild = true;
-                }
-            }
-
-            if (need_rebuild) {
+                if (inst->data_pin != output_pins[i])
+                    audio_i2s_attach_data_pin(inst, output_pins[i]);
+            } else {
                 audio_i2s_config_t i2s_cfg = {
                     .data_pin = output_pins[i],
                     .clock_pin_base = i2s_effective_bck_pin(),
@@ -593,41 +686,42 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
                     // per output slot (channel index == slot index).  The
                     // outgoing S/PDIF instance released channel i in Pass 1.
                     .dma_channel = i,
+#if !PICO_RP2350
+                    .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
+#endif
                     .pio_sm = i,
                     .pio = PICO_AUDIO_SPDIF_PIO,
-                    .dma_irq = PICO_AUDIO_I2S_DMA_IRQ,
                     .clock_master = want_master,
                     .external_clock = want_extclk,
+                    .ring_base = slot_ring_store[i],
                 };
-                audio_i2s_setup(i2s_instance_ptrs[i], &audio_format_48k, &i2s_cfg);
-                // Re-formats the slot's shared static consumer pool for I2S (no alloc).
-                audio_i2s_connect_extra(i2s_instance_ptrs[i], producer_pools[i],
-                                        false, slot_consumer_pools[i], NULL);
+                audio_i2s_setup(i2s_instance_ptrs[i], output_rate_hz, &i2s_cfg);
                 if (had_i2s) {
                     printf("Slot %d %s I2S master\n", i, want_master ? "promoted to" : "demoted to");
                 }
             }
-        } else if (had_i2s) {
-            // I2S → SPDIF: the I2S teardown in Pass 1 released DMA channel i
-            // and PIO SM i.  Fully re-set-up the S/PDIF instance on the same
-            // channel/SM (mirrors boot), reclaiming the shared resources.
+        } else if (had_i2s || spdif_rebuild[i]) {
+            // I2S → SPDIF (the Pass 1 I2S teardown released DMA channel i and
+            // PIO SM i) or an encoder flip: fully re-set-up the S/PDIF instance
+            // on the same channel/SM (mirrors boot).
             audio_spdif_instance_t *spdif_inst = spdif_instance_ptrs[i];
             audio_spdif_config_t spdif_cfg = {
                 .pin = output_pins[i],
                 .dma_channel = i,
+#if !PICO_RP2350
+                .dma_reload_channel = OUTPUT_SLOT_RELOAD_DMA_BASE + i,
+#endif
                 .pio_sm = i,
                 .pio = PICO_AUDIO_SPDIF_PIO,
-                .dma_irq = PICO_AUDIO_SPDIF_DMA_IRQ,
+                .ring_base = slot_ring_store[i],
             };
-            audio_spdif_setup(spdif_inst, &audio_format_48k, &spdif_cfg);
-            // Re-formats the slot's shared static consumer pool back to S/PDIF
-            // (re-points buffers + re-fills IEC-60958 framing), re-wires the
-            // connection, and re-applies the current sample-rate divider via
-            // update_pio_frequency — no alloc/free. The pool was last formatted
-            // for I2S.
-            audio_spdif_connect_extra(spdif_inst, producer_pools[i], false,
-                                      slot_consumer_pools[i], NULL);
-            memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
+            audio_spdif_setup(spdif_inst, output_rate_hz, &spdif_cfg);
+            if (had_i2s) memset(i2s_instance_ptrs[i], 0, sizeof(audio_i2s_instance_t));
+        } else {
+            // SPDIF stays SPDIF: claim a moved pin (the old one was released above).
+            audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
+            if (inst && inst->ring && inst->pin != output_pins[i])
+                audio_spdif_attach_pin(inst, output_pins[i]);
         }
     }
 
@@ -653,32 +747,15 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
 
     memcpy(output_types, target_types, NUM_SPDIF_INSTANCES);
 
-    // Start/stop MCK based on whether any slot is now I2S, or I2S is the
-    // active input (the external source may need MCK regardless of the
-    // output types).  In I2S clock-slave mode MCK is forced off: a locally
-    // generated MCK would be asynchronous to the external BCK/LRCLK, which
-    // is invalid for downstream converters.
-    bool any_i2s = (active_input_source == INPUT_SOURCE_I2S);
-    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-        if (output_types[i] == OUTPUT_TYPE_I2S) { any_i2s = true; break; }
-    }
-    if (want_extclk) {
-        audio_i2s_mck_set_enabled(false);
-    } else if (any_i2s && i2s_mck_enabled) {
-        // Set divider BEFORE enabling the GPOUTn block so MCK starts at the
-        // correct frequency.  Reversed order would briefly run MCK at the
-        // previous divider, causing a transient PLL relock chirp on
-        // connected DACs.  Matches the REQ_SET_MCK_ENABLE vendor command
-        // order.  No multiplier sanitization needed — CLK_GPOUTn handles
-        // every Fs × multiplier combination.
-        audio_i2s_mck_update_frequency(audio_state.freq, i2s_mck_multiplier);
-        audio_i2s_mck_set_enabled(true);
-    } else if (!any_i2s) {
-        audio_i2s_mck_set_enabled(false);
-    }
+    // In I2S clock-slave mode MCK is forced off: a local MCK would be
+    // asynchronous to the external BCK/LRCLK, invalid for downstream converters.
+    apply_mck_policy();
 
     // Restart all outputs in sync (handles both SPDIF and I2S instances)
     complete_pipeline_reset();
+#if ENABLE_SUB
+    if (pdm_pin_moves) pdm_release_hw();
+#endif
 
     __dmb();
     output_type_switch_in_progress = false;
@@ -705,18 +782,12 @@ static void process_type_switches(uint8_t change_mask, const uint8_t new_types[]
     }
 
     printf("Type switch complete: mask=0x%02x\n", change_mask);
+    return true;
 }
 
-// Rebuild every I2S output slot's clocking without changing types: called
-// when a transition crosses the I2S clock-slave boundary (mode change, or a
-// source switch into/out of slave-clocked I2S), so the slots swap between
-// the internal clkout/dataout programs and the external-clock program, and
-// after bulk/preset restores, which can install a new i2s_bck_pin with an
-// unchanged type map.  process_type_switches detects the clocking mismatch
-// (master election / external-clock mode / BCK pin) against the live
-// instances and does all the heavy lifting (quiesce, rebuild, MCK policy,
-// synchronized restart); with nothing mismatched it returns without
-// disruption.  No-op when no slot is I2S.
+// Rebuild every I2S output slot's clocking without changing types, when a
+// transition crosses the I2S clock-slave boundary (mode change, or a source
+// switch into/out of slave-clocked I2S).  No-op when nothing mismatches.
 static void rebuild_i2s_output_clocking(void) {
     extern uint8_t output_types[];
     uint8_t mask = 0;
@@ -724,6 +795,31 @@ static void rebuild_i2s_output_clocking(void) {
         if (output_types[i] == OUTPUT_TYPE_I2S) mask |= (uint8_t)(1u << i);
     }
     if (mask) process_type_switches(mask, output_types);
+}
+
+// Shared tail of boot and the restore handlers: old_types is the live type map
+// from before the restore wrote output_types[] and the pin globals.  Returns
+// true if it ran a transition, else false after the bookkeeping-only moves
+// (stopped MCK/PDM), leaving the caller's own completion to run.
+static bool apply_restored_outputs(const uint8_t old_types[]) {
+    extern uint8_t output_types[];
+    extern uint8_t output_pins[];
+
+    uint8_t new_types[NUM_SPDIF_INSTANCES];
+    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
+    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
+    if (process_type_switches((uint8_t)((1u << NUM_SPDIF_INSTANCES) - 1), new_types))
+        return true;
+    memcpy(output_types, new_types, NUM_SPDIF_INSTANCES);
+#if ENABLE_SUB
+    uint8_t pdm_pin = output_pins[NUM_PIN_OUTPUTS - 1];
+    if (pdm_pin_needs_move(pdm_pin)) {
+        if (pdm_hold_for_pin_move()) pdm_change_pin(pdm_pin);
+        pdm_release_hw();
+    }
+#endif
+    apply_mck_policy();
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -755,7 +851,7 @@ static void process_pin_changes(uint8_t mask) {
     bool rx_was_running = (input_source_is_spdif(active_input_source) &&
                            spdif_input_get_state() != SPDIF_INPUT_INACTIVE);
     if (rx_was_running) {
-        spdif_input_stop();
+        spdif_input_suspend();
         spdif_prefilling = false;
     }
 
@@ -768,11 +864,11 @@ static void process_pin_changes(uint8_t mask) {
         if (!(mask & (1u << i))) continue;
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (inst && inst->consumer_pool && inst->data_pin != output_pins[i])
+            if (inst && inst->ring && inst->data_pin != output_pins[i])
                 audio_i2s_change_data_pin(inst, output_pins[i]);
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (inst && inst->consumer_pool && inst->pin != output_pins[i])
+            if (inst && inst->ring && inst->pin != output_pins[i])
                 audio_spdif_change_pin(inst, output_pins[i]);
         }
     }
@@ -822,9 +918,9 @@ static void reset_usb_feedback_loop(void) {
 //
 // Arming the mute envelope does not make the wire silent: it advances only
 // when a packet is processed, and its gain applies ahead of the per-output
-// delay lines and consumer queues.  Disruptive brackets therefore wait on
-// pipeline_fade_to_silence_poll(), which reports true only once rendered
-// zeros have had time to reach the wire; when no producer is running (no
+// delay lines and output rings.  Disruptive brackets therefore wait on
+// pipeline_fade_to_silence_poll(), which reports true only once every ring
+// reader has played past the rendered zeros; when no producer is running (no
 // packet will ever advance the envelope) it latches the envelope at zero
 // instead.  Call paths, ordering against the DAC hardware mute, and the full
 // design: Documentation/current_architecture.md "Preset-Switch Mute &
@@ -836,16 +932,6 @@ static void reset_usb_feedback_loop(void) {
 // refresh and prepare_pipeline_reset() taking ownership.  Kept short so a
 // fade that is armed and then abandoned unmutes promptly.
 #define PIPELINE_FADE_REQUEST_MS    40u
-// Post-fade dwell, in samples of output: a full consumer pool
-// (PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT per buffer) plus a couple of producer
-// blocks still in the connection.  The longest active output delay line is
-// added on top at runtime, and the whole thing is converted to a wall-clock
-// deadline at the live sample rate, so 44.1 / 48 / 96 kHz all wait the same
-// amount of AUDIO rather than the same amount of time.
-#define PIPELINE_FADE_DRAIN_SAMPLES \
-    ((uint32_t)(SPDIF_CONSUMER_BUFFER_COUNT * PICO_AUDIO_SPDIF_DMA_SAMPLE_COUNT) + 2u * 192u)
-// Fixed margin on top, covering scheduling slack in the settle loop.
-#define PIPELINE_FADE_DRAIN_MARGIN_MS 4u
 // Defensive cap on the whole settle (fade + drain), for a producer that
 // stalls after being declared live.  Comfortably above the worst real case
 // (8 ms fade + ~30 ms of queue + 42 ms of delay line).
@@ -854,15 +940,13 @@ static void reset_usb_feedback_loop(void) {
 // operation; the next poll starts a fresh one rather than inheriting its
 // "already silent" verdict.
 #define PIPELINE_FADE_STALE_US   50000u
-// Dwell held at zero after the synchronized restart, before the envelope
-// ramps back up: long enough for the consumer pools to refill from empty
-// (~16 ms of audio per slot) with margin.  Any configured DAC hardware-mute
-// release dwell is added on top at runtime.
-#define PIPELINE_POST_RESET_MUTE_MS 24u
+// Floor on an operation's mute counter: outlasts packets produced between
+// prepare_pipeline_reset() and the restart, so the envelope cannot fade back
+// up inside the disruptive window.
+#define PIPELINE_OP_MUTE_FLOOR_MS 24u
 
 static uint64_t fade_last_poll_us = 0;
 static uint64_t fade_start_us = 0;
-static uint64_t fade_drain_deadline_us = 0;
 static bool fade_drain_armed = false;
 // Set when a settle has run to completion and cleared as soon as the envelope
 // is seen above zero again.  Lets a nested or back-to-back prepare (a handler
@@ -877,15 +961,15 @@ static bool pipeline_wire_silent = false;
 // tracks the state of the outputs rather than of any one operation).
 static void pipeline_fade_reset(void) {
     fade_drain_armed = false;
-    fade_drain_deadline_us = 0;
     fade_last_poll_us = 0;
     fade_start_us = 0;
 }
 
 // True while something is actually feeding process_input_block(); mirrors the
 // producer set the main loop services (and the generator's idle pump, which
-// is what fills the pools when no source is streaming).
-static bool pipeline_producer_is_streaming(void) {
+// is what fills the rings when no source is streaming).  Public: the CS
+// INPUT_LEVEL_MAX noun gates on it (peaks[] freezes when blocks stop).
+bool pipeline_producer_is_streaming(void) {
     extern volatile bool sync_started;
     if (active_input_source == INPUT_SOURCE_USB && sync_started) return true;
     if (input_source_is_spdif(active_input_source) &&
@@ -908,10 +992,39 @@ static bool pipeline_producer_is_streaming(void) {
     return false;
 }
 
-// One service pass over whatever is producing blocks.  Used by the blocking
-// spin in prepare_pipeline_reset(); the non-blocking gate relies on the main
-// loop's own calls instead.
-static void pipeline_service_producer(void) {
+// The limiter's delay can only appear or vanish in silence.  With packets
+// flowing, hold the fade and let the pipeline switch once the rings are zero.
+// With none (no producer, or USB flagged live but idle) switch directly.
+#define LIMITER_ENGAGE_IDLE_US 50000u
+static void limiter_engage_service(void) {
+    static uint32_t last_count;
+    static uint64_t last_packet_us, last_call_us;
+    bool want = limiter_wants_engaged();
+    uint64_t now = time_us_64();
+    uint32_t count = limiter_packet_count();
+    // A gap between calls is a blocked main loop, not an idle producer.
+    bool stalled_here = (now - last_call_us) > 10000u;
+    last_call_us = now;
+    if (count != last_count || want == limiter_is_engaged() || stalled_here) {
+        last_count = count;
+        last_packet_us = now;
+    }
+    if (want == limiter_is_engaged()) return;
+    if (!pipeline_producer_is_streaming() || (now - last_packet_us) > LIMITER_ENGAGE_IDLE_US) {
+        limiter_force_engage(want);
+        return;
+    }
+    if (limiter_switch_ready()) return;   // already silent: switches next packet
+    uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
+    pipeline_hold_soft_mute(samples_for_duration_ms(fs, PIPELINE_FADE_REQUEST_MS));
+}
+
+// One delivery pass over the active producer.  The main loop sets lock_gated so a
+// clock-slave I2S input delivers only while LOCKED (pre-lock it would run at a
+// foreign rate and drain the prefill's mute counter).  The reset spins clear it,
+// so a fade completes on whatever still arrives.
+static void pipeline_service_producer(bool lock_gated) {
+    input_delivery_mark();
     if (active_input_source == INPUT_SOURCE_USB) {
         usb_audio_drain_ring();
     } else if (input_source_is_spdif(active_input_source)) {
@@ -921,11 +1034,16 @@ static void pipeline_service_producer(void) {
         adat_input_poll();
 #endif
     } else if (active_input_source == INPUT_SOURCE_I2S) {
-        i2s_input_poll();
+        if (!lock_gated || i2s_clock_mode != I2S_CLOCK_MODE_SLAVE ||
+            i2s_slave_get_state() == I2S_SLAVE_LOCKED)
+            i2s_input_poll();
     }
     // Generator audio has to fade out like any other source, and the pump is
     // the only block source when no input is streaming.  No-op when idle.
     siggen_pump();
+    // Every caller pumps, the blocking spins included: a producer that stalls in
+    // one would otherwise replay the previous ring lap once fill + erase-ahead drain.
+    output_rings_idle_pump();
 }
 
 static bool pipeline_fade_to_silence_poll(void) {
@@ -961,16 +1079,12 @@ static bool pipeline_fade_to_silence_poll(void) {
 
     if (!fade_drain_armed) {
         if (!pipeline_mute_is_silent()) return false;
-        // The envelope reached zero; now let those zeros reach the wire.
-        uint64_t drain_samples =
-            (uint64_t)PIPELINE_FADE_DRAIN_SAMPLES + pipeline_max_active_delay_samples();
-        uint32_t drain_ms = PIPELINE_FADE_DRAIN_MARGIN_MS +
-            (uint32_t)((drain_samples * 1000u + fs - 1u) / fs);
-        fade_drain_deadline_us = now + (uint64_t)drain_ms * 1000u;
+        // The envelope reached zero; delay lines still hold pre-fade audio.
+        output_rings_silence_mark_arm(pipeline_max_active_delay_samples());
         fade_drain_armed = true;
     }
 
-    if ((int64_t)(now - fade_drain_deadline_us) < 0) return false;
+    if (!output_rings_silence_mark_reached()) return false;
 
     pipeline_latch_mute_silence();
     pipeline_wire_silent = true;
@@ -984,7 +1098,7 @@ static bool pipeline_fade_to_silence_poll(void) {
 // PIPELINE_FADE_CAP_US.
 static void pipeline_settle_to_silence(void) {
     while (!pipeline_fade_to_silence_poll()) {
-        pipeline_service_producer();
+        pipeline_service_producer(false);
         tight_loop_contents();
     }
 }
@@ -1014,7 +1128,7 @@ static void prepare_pipeline_reset(uint32_t mute_samples) {
     {
         uint32_t min_samples = samples_for_duration_ms(
             audio_state.freq ? audio_state.freq : 48000u,
-            PIPELINE_POST_RESET_MUTE_MS);
+            PIPELINE_OP_MUTE_FLOOR_MS);
         if (mute_samples < min_samples) mute_samples = min_samples;
     }
     preset_mute_counter = mute_samples;
@@ -1119,59 +1233,10 @@ static bool pipeline_reset_ready(void) {
     return dac_hw_mute_hold_elapsed();
 }
 
-// Per-slot teardown: stop the output PIO SM, mask the channel's DMA IRQ,
-// abort the DMA, return the playing_buffer to the consumer pool, drain the
-// consumer pipeline, then re-arm the channel IRQ.  Safe to call with main
-// interrupts ENABLED, via a layered protection chain:
-//
-//   1. audio_*_set_enabled(inst, false) halts the PIO state machine,
-//      stopping DREQ-driven DMA progress.  This is NOT the IRQ-skip
-//      gate — the shared DMA IRQ handlers in audio_spdif.c:412-442 and
-//      audio_i2s_multi.c:504-524 do NOT read inst->enabled; they gate
-//      on dma_irqn_get_channel_status() (i.e. the post-mask `ints`
-//      register).  The `enabled` flag governs whether the audio path
-//      produces into the producer pool, not whether the IRQ handler
-//      services completions.
-//
-//   2. dma_irqn_set_channel_enabled(false) masks this channel's IRQ
-//      bit in irq_ctrl[irq_index].inte.  After this point the shared
-//      handler reads dma_irqn_get_channel_status as 0 for this channel
-//      and skips it — even if the underlying raw completion bit fires.
-//      THIS is the actual race protection.
-//
-//   3. dma_channel_abort() is a HW-level stop with a busy-wait for
-//      completion.  Critically: there is a brief window between step 1
-//      (SM stop) and step 2 (IRQ mask) where the IRQ handler CAN
-//      still fire if the last DMA word completed at exactly that
-//      instant.  In that window the racing handler may have called
-//      give_audio_buffer(playing_buffer) + audio_start_dma_transfer()
-//      — populating playing_buffer again and starting a fresh DMA.
-//      The abort here kills any such re-started DMA cleanly.
-//
-//   4. The `if (inst->playing_buffer) give_audio_buffer(...)` check
-//      AFTER the abort is NOT redundant — it handles the race in (3).
-//      Removing it would leak a buffer and (on re-enable) play stale
-//      audio.  Future maintainers: do not "simplify" this.
-//
-//   5. *_reset_consumer_pipeline() drains the prepared list back to
-//      the free list.  Safe because the channel IRQ is masked (the
-//      only writer to this consumer pool from IRQ context); the spin-
-//      lock inside the pool ops is the cross-with-main-thread guard.
-//
-//   6. dma_irqn_acknowledge_channel() clears any stale `ints` bit set
-//      during the (3) race window BEFORE re-arming the line, so no
-//      spurious post-reset interrupt fires.
-//
-// Concurrent producers that DON'T race here:
-//   - USB audio class ISR (usb_audio.c:1286 → usb_audio_ring_push) only
-//     pushes to the SPSC audio_ring.  Never touches consumer pools.
-//   - USB SOF ISR (usb_audio.c:1315-1363) reads inst->words_consumed +
-//     inst->current_transfer_words; these are written only from the
-//     DMA IRQ handler.  With the channel IRQ masked, they're stable.
-//   - Core 1 is idle: prepare_pipeline_reset() spin-waited for
-//     work_done, and preset_loading=true blocks new dispatch from
-//     process_audio_packet.  PDM mode (if active) operates on its own
-//     ring/DMA and never touches output pools.
+// Per-slot teardown: stop the SM and its free-running ring DMA, then reset the
+// ring accounting so the next synchronized start begins at frame 0.  Core 1 is
+// idle here (prepare_pipeline_reset waited for work_done); the SOF ISR's
+// consumed read is made atomic inside the ring reset itself.
 static void teardown_output_slot(int slot_idx) {
     extern uint8_t output_types[];
     extern audio_spdif_instance_t *spdif_instance_ptrs[];
@@ -1179,32 +1244,18 @@ static void teardown_output_slot(int slot_idx) {
 
     if (output_types[slot_idx] == OUTPUT_TYPE_I2S) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[slot_idx];
-        if (!inst || !inst->consumer_pool) return;
+        if (!inst || !inst->ring) return;
 
+        // set_enabled(false) stops the SM and the free-running ring DMA;
+        // an already-disabled instance has no DMA running.
         if (inst->enabled) audio_i2s_set_enabled(inst, false);
-        dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-        dma_channel_abort(inst->dma_channel);
-        if (inst->playing_buffer) {
-            give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-            inst->playing_buffer = NULL;
-        }
         i2s_reset_consumer_pipeline(inst);
-        dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-        dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, true);
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[slot_idx];
-        if (!inst || !inst->consumer_pool) return;
+        if (!inst || !inst->ring) return;
 
         if (inst->enabled) audio_spdif_set_enabled(inst, false);
-        dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, false);
-        dma_channel_abort(inst->dma_channel);
-        if (inst->playing_buffer) {
-            give_audio_buffer(inst->consumer_pool, inst->playing_buffer);
-            inst->playing_buffer = NULL;
-        }
         spdif_reset_consumer_pipeline(inst);
-        dma_irqn_acknowledge_channel(inst->dma_irq, inst->dma_channel);
-        dma_irqn_set_channel_enabled(inst->dma_irq, inst->dma_channel, true);
     }
 }
 
@@ -1231,29 +1282,63 @@ static void i2s_slave_gate_on_lrclk(void) {
     while (gpio_get(lrclk))  { if (time_us_64() > deadline) return; }
 }
 
+// Start every prepared output slot SM in ONE pio_enable_sm_mask_in_sync
+// write.  Shared by complete_pipeline_reset (Phase 2) and
+// enable_outputs_in_sync; there is deliberately no other start path for
+// output slots, so mixed-type start behavior cannot diverge again.
+//
+// Why one mask write: both output types live on PICO_AUDIO_SPDIF_PIO
+// (asserted below), so a combined mask starts SPDIF and I2S SM clocks in
+// the same sys_clk cycle AND resets their fractional clkdiv accumulators
+// together.  The previous non-slave path issued two group starts
+// (audio_spdif_enable_sync then audio_i2s_enable_sync) with the I2S DMA
+// priming between them, which left a fixed few-microsecond inter-type
+// start skew and unsynchronized divider phase at fractional rates.
+// Single-type configs are unchanged (the mask degenerates to one group).
+//
+// In I2S clock-slave mode the write is additionally gated on an external
+// LRCLK edge after both types are primed (only when an extclk I2S slot
+// exists; up to ~35 us with IRQs off) so the gate-to-start latency cannot
+// smear the extclk program's one-frame discard across a frame boundary
+// at 96 kHz.
+//
+// Caller must hold interrupts disabled across this call: the DMAs primed
+// by the prepare calls sit stalled against their stopped SMs (the 8-word
+// PIO TX FIFO absorbs the head of the transfer). No ISR that reads or
+// writes ring state (SOF consumed read, stall alarm) may run between prime
+// and start, or one type can start a frame off the other.
+static void start_output_slots_in_sync(audio_spdif_instance_t *spdif_sync[], uint spdif_count,
+                                       audio_i2s_instance_t *i2s_sync[], uint i2s_count) {
+    uint32_t mask = 0;
+    PIO out_pio = NULL;
+    if (spdif_count) {
+        mask |= audio_spdif_enable_sync_prepare(spdif_sync, spdif_count);
+        out_pio = spdif_sync[0]->pio;
+    }
+    if (i2s_count) {
+        assert(!out_pio || i2s_sync[0]->pio == out_pio);
+        mask |= audio_i2s_enable_sync_prepare(i2s_sync, i2s_count);
+        out_pio = i2s_sync[0]->pio;
+        if (i2s_slave_mode_active()) i2s_slave_gate_on_lrclk();
+    }
+    if (mask) pio_enable_sm_mask_in_sync(out_pio, mask);
+}
+
 // Three-phase pipeline reset.  The IRQ-disabled critical section in
-// Phase 2 is intentionally tiny — only the synchronized PIO SM start
-// needs atomicity (preserves CLAUDE.md's slot-alignment invariant for
-// single-type configs).  Phase 1 (per-slot teardown) and Phase 3 (USB
-// feedback reset) run with interrupts enabled.
+// Phase 2 is intentionally tiny; only the synchronized PIO SM start
+// needs atomicity (preserves CLAUDE.md's slot-alignment invariant).
+// Phase 1 (per-slot teardown) and Phase 3 (USB feedback reset) run with
+// interrupts enabled.
 //
 // Why keep blackout small: USB audio class ISRs continue to drain
 // packets into the audio_ring throughout Phase 1, eliminating a ~1 ms
 // USB starvation window that previously compounded the audible I2S DAC
 // click on input-source switches.
 //
-// Phase 2 outer save_and_disable_interrupts wraps BOTH library calls
-// (audio_spdif_enable_sync + audio_i2s_enable_sync).  Although each
-// library has its own inner save_and_disable_interrupts around its
-// pio_enable_sm_mask_in_sync call, the outer wrap exists to bracket
-// the cross-type SPDIF<->I2S boundary: without it, a stale DMA IRQ or
-// SOF could fire between the two enable_sync calls and either disturb
-// USB feedback baselining or let one type's just-primed DMA complete
-// an extra transfer before the other type's clocks start, producing a
-// 1-frame inter-type skew.  Do NOT split this critical section across
-// the two calls "to shrink it further" — it would silently break
-// mixed-output configs and the regression would only surface on
-// installations actually running both output types.
+// Phase 2's save_and_disable_interrupts wraps the prime-and-start helper
+// (start_output_slots_in_sync); see its comment for why prime and start
+// must be atomic.  Do NOT shrink this critical section; the regression
+// would only surface on installations actually running both output types.
 //
 // KNOWN RACE (B1, lg_sound_sync-style benign): Phase 3's
 // reset_usb_feedback_loop() performs ~8 non-atomic field writes to
@@ -1283,40 +1368,17 @@ static void complete_pipeline_reset(void) {
         teardown_output_slot(i);
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (inst && inst->consumer_pool) i2s_sync[i2s_count++] = inst;
+            if (inst && inst->ring) i2s_sync[i2s_count++] = inst;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (inst && inst->consumer_pool) spdif_sync[spdif_count++] = inst;
+            if (inst && inst->ring) spdif_sync[spdif_count++] = inst;
         }
     }
 
-    // Phase 2: tiny IRQ-disabled section — synchronized PIO start.
-    // See block comment above for why this wraps BOTH enable_sync calls.
-    //
-    // I2S clock-slave mode instead primes both output types first, gates on
-    // an external LRCLK edge (only when an extclk I2S slot exists; up to
-    // ~35 us with IRQs off), and starts every slot in ONE mask write, so the
-    // gate-to-start latency cannot smear the extclk program's one-frame
-    // discard across a frame boundary at 96 kHz.  Both types share
-    // PICO_AUDIO_SPDIF_PIO, so a combined mask is valid.
+    // Phase 2: tiny IRQ-disabled section; synchronized single-mask PIO
+    // start for every slot of both types (see start_output_slots_in_sync).
     uint32_t flags = save_and_disable_interrupts();
-    if (i2s_slave_mode_active()) {
-        uint32_t mask = 0;
-        PIO out_pio = NULL;
-        if (spdif_count) {
-            mask |= audio_spdif_enable_sync_prepare(spdif_sync, spdif_count);
-            out_pio = spdif_sync[0]->pio;
-        }
-        if (i2s_count) {
-            mask |= audio_i2s_enable_sync_prepare(i2s_sync, i2s_count);
-            out_pio = i2s_sync[0]->pio;
-            i2s_slave_gate_on_lrclk();
-        }
-        if (mask) pio_enable_sm_mask_in_sync(out_pio, mask);
-    } else {
-        if (spdif_count) audio_spdif_enable_sync(spdif_sync, spdif_count);
-        if (i2s_count) audio_i2s_enable_sync(i2s_sync, i2s_count);
-    }
+    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count);
     restore_interrupts(flags);
 
     // Phase 3: USB feedback reset.  See B1 note in block comment above
@@ -1324,9 +1386,9 @@ static void complete_pipeline_reset(void) {
     reset_usb_feedback_loop();
 
     // Phase 3.5: arm the fade back up.  Hold the envelope at zero until the
-    // just-restarted pools refill and the DAC mute pin deasserts; a ramp that
-    // starts earlier runs into a starved pool or completes under the analog
-    // mute (see current_architecture.md "Preset-Switch Mute", fade back up).
+    // restarted rings reach their target fill and the DAC mute pin deasserts;
+    // a ramp that starts earlier completes under the analog mute (see
+    // current_architecture.md "Preset-Switch Mute", fade back up).
     // Floor only, never a shortening: the prefill handshakes own their own
     // unmute, and the flash bracket's longer window is left intact.  Without
     // preset_loading set (a completion with no matching prepare) the dwell
@@ -1334,8 +1396,8 @@ static void complete_pipeline_reset(void) {
     // prefill-handshake signal.
     {
         uint32_t fs = audio_state.freq ? audio_state.freq : 48000u;
-        uint32_t dwell = samples_for_duration_ms(
-            fs, PIPELINE_POST_RESET_MUTE_MS + (uint32_t)dac_hw_mute_release_ms());
+        uint32_t dwell = output_ring_target_frames +
+            samples_for_duration_ms(fs, (uint32_t)dac_hw_mute_release_ms());
         if (preset_loading) {
             if (preset_mute_counter < dwell) preset_mute_counter = dwell;
         } else {
@@ -1389,8 +1451,8 @@ static void complete_pipeline_reset(void) {
 #endif
 }
 
-// Disable all outputs, abort DMA, drain consumer pipelines. Outputs stay
-// disabled so consumer buffers can be prefilled before starting playback.
+// Disable all outputs, stop their DMA and reset their rings. Outputs stay
+// disabled so the rings can be prefilled before starting playback.
 // Counterpart: enable_outputs_in_sync().
 //
 // Like complete_pipeline_reset(), runs the per-slot teardown with main
@@ -1421,32 +1483,16 @@ static void enable_outputs_in_sync(void) {
     for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
         if (output_types[i] == OUTPUT_TYPE_I2S) {
             audio_i2s_instance_t *inst = i2s_instance_ptrs[i];
-            if (inst && inst->consumer_pool) i2s_sync[i2s_count++] = inst;
+            if (inst && inst->ring) i2s_sync[i2s_count++] = inst;
         } else {
             audio_spdif_instance_t *inst = spdif_instance_ptrs[i];
-            if (inst && inst->consumer_pool) spdif_sync[spdif_count++] = inst;
+            if (inst && inst->ring) spdif_sync[spdif_count++] = inst;
         }
     }
 
-    // Slave-mode gated combined start: same rationale and structure as
-    // complete_pipeline_reset Phase 2.
-    if (i2s_slave_mode_active()) {
-        uint32_t mask = 0;
-        PIO out_pio = NULL;
-        if (spdif_count) {
-            mask |= audio_spdif_enable_sync_prepare(spdif_sync, spdif_count);
-            out_pio = spdif_sync[0]->pio;
-        }
-        if (i2s_count) {
-            mask |= audio_i2s_enable_sync_prepare(i2s_sync, i2s_count);
-            out_pio = i2s_sync[0]->pio;
-            i2s_slave_gate_on_lrclk();
-        }
-        if (mask) pio_enable_sm_mask_in_sync(out_pio, mask);
-    } else {
-        if (spdif_count) audio_spdif_enable_sync(spdif_sync, spdif_count);
-        if (i2s_count) audio_i2s_enable_sync(i2s_sync, i2s_count);
-    }
+    // Synchronized single-mask start for both types; slave-mode LRCLK
+    // gating is handled inside (see start_output_slots_in_sync).
+    start_output_slots_in_sync(spdif_sync, spdif_count, i2s_sync, i2s_count);
 
     restore_interrupts(flags);
 
@@ -1459,11 +1505,9 @@ static void enable_outputs_in_sync(void) {
 #endif
 }
 
-// Flash writes disable interrupts for tens of milliseconds. Even when DSP
-// parameters are unchanged (e.g. preset save or directory writes), that
-// blackout can leave output consumer pools underfilled and inter-slot phase
-// skewed.  Bracket every deferred flash write with these helpers so audio
-// always resumes from a deterministic, synchronized state.
+// Flash writes stall the main loop for tens of milliseconds.  Bracket every
+// deferred flash write with these helpers so audio always resumes from a
+// deterministic, synchronized state.
 //
 // Additional anti-pop handling:
 //  1) Use a rate-aware mute window (ms-based, not fixed sample count).
@@ -1497,33 +1541,21 @@ static bool i2s_suspended_for_flash = false;
 static void prepare_flash_write_operation(void) {
     // Drain the current input source once before the mute engages so the
     // envelope starts from the freshest possible state.
-    if (active_input_source == INPUT_SOURCE_USB) {
-        usb_audio_drain_ring();
-    } else if (input_source_is_spdif(active_input_source)) {
-        spdif_input_poll();
-    } else if (active_input_source == INPUT_SOURCE_I2S) {
-        i2s_input_poll();
-    }
-#if PICO_RP2350
-    else if (active_input_source == INPUT_SOURCE_ADAT) {
-        adat_input_poll();
-    }
-#endif
+    pipeline_service_producer(false);
 
     prepare_pipeline_reset(samples_for_duration_ms(audio_state.freq,
                                                    FLASH_WRITE_PREMUTE_MS));
 
     // The fade already ran inside prepare_pipeline_reset(); this loop does
-    // not own it.  It keeps the consumer pools topped up with muted samples
-    // right up to the blackout (the SPDIF completion path relies on that
-    // pre-fill) and absorbs the DAC hardware-mute hold so the DAC has its
-    // full ramp time before the clocks stop.  Skipped when nothing streams:
-    // no audio, so no hold to honor.
+    // not own it.  It keeps the output rings topped up with muted samples
+    // right up to the blackout and absorbs the DAC hardware-mute hold so the
+    // DAC has its full ramp time before the window.  Skipped when nothing
+    // streams: no audio, so no hold to honor.
     if (pipeline_producer_is_streaming()) {
         uint64_t start_us = time_us_64();
         while ((time_us_64() - start_us) < FLASH_WRITE_FADE_SETTLE_US
                || !dac_hw_mute_hold_elapsed()) {
-            pipeline_service_producer();
+            pipeline_service_producer(false);
             tight_loop_contents();
         }
     }
@@ -1542,7 +1574,7 @@ static void prepare_flash_write_operation(void) {
     // cleanly here; complete_flash_write_operation_*() restarts.
     if (input_source_is_spdif(active_input_source) &&
         spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-        spdif_input_stop();
+        spdif_input_suspend();
         spdif_prefilling = false;
         spdif_suspended_for_flash = true;
     }
@@ -1563,6 +1595,10 @@ static void prepare_flash_write_operation(void) {
     // sync after the ring laps.  preset_loading is still set from
     // prepare_pipeline_reset() above, so the main-loop ADAT lock block
     // re-runs the drain/prefill/enable handshake once LOCKED returns.
+
+    // Last step: one full ring of framed silence covers the main loop until
+    // the flash primitives open their stall bracket.
+    output_rings_stamp_silence_ahead();
 }
 
 // Restart SPDIF RX if prepare_flash_write_operation() tore it down, so
@@ -1604,40 +1640,34 @@ static void resume_i2s_after_flash(void) {
 // metadata-only "light" path once resumed halted clocks mid-frame and left
 // BCK-PLL DACs (PCM5102 with SCK grounded) persistently mis-locked in the
 // field.  The clocks no longer halt (selective blackout), but this unified
-// completion is still what refills the drained pools from a deterministic
+// completion is still what refills the drained rings from a deterministic
 // synchronized state and is the shared owner of the feedback reset and the
 // DAC mute release; dropping the restart for topology-unchanged writes is
 // the separate no-teardown-completions work.  Full history and rationale:
 // Documentation/current_architecture.md "Flash Operation Safety".
-static void complete_flash_write_operation_full(void) {
-#if PICO_RP2350
-    // The slots counted a starvation per silence buffer through the window,
-    // but ADAT's own IRQ-less ring free-ran for the same span and is not
-    // behind; mirroring the backlog would push the ADAT-to-slot offset the
-    // wrong way.  Drop it; the synchronized restart below (or the SPDIF
-    // prefill's enable_outputs_in_sync()) re-canonicalizes via a resync.
-    adat_output_rebaseline_starvations();
-#endif
-
+// Input half of the flash completion, shared with callers whose own
+// output transition already did the synchronized restart.
+static void complete_flash_write_resume_inputs(void) {
     // Restart SPDIF RX if prepare_flash_write_operation() suspended it.
     // The lock-acquisition block in the main loop will drain outputs and
     // run the prefill handshake once RX re-locks.
     resume_spdif_after_flash();
 
     // Restart I2S input likewise.  Unlike SPDIF it has no lock handshake:
-    // the input falls through to complete_pipeline_reset() below (the
+    // the input falls through to complete_pipeline_reset() (the
     // non-SPDIF branch), whose trailing i2s_input_resync() re-phases a
     // slave against the freshly restarted TX master.
     resume_i2s_after_flash();
+}
+
+static void complete_flash_write_operation_full(void) {
+    complete_flash_write_resume_inputs();
 
     if (input_source_is_spdif(active_input_source)) {
-        // For SPDIF input: the slots played continuous silence across the
-        // window (pre-filled pools, then the framed silence buffers).  Skip
-        // complete_pipeline_reset(); draining the pools here would force
-        // outputs to restart against an empty pool, causing pops and
-        // uneven inter-slot fill.  The hardware mute is likewise left asserted;
-        // the lock-acquisition prefill path re-enables outputs in sync after
-        // re-lock and owns the matching dac_hw_mute_release().
+        // For SPDIF input the lock-acquisition prefill path owns the
+        // synchronized restart and the DAC mute release once RX re-locks; a
+        // reset here would only be undone by it.  The hardware mute stays
+        // asserted until then.
         reset_usb_feedback_loop();
         return;
     }
@@ -1686,6 +1716,22 @@ void core0_init() {
 
     bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
 
+    // Soft VCXO (system PLL trim): claims its explicit DMA channels, DMA
+    // timer 0 and PWM pacer slice before any dynamic DMA claims below.
+    soft_vcxo_init();
+
+    // Claim the output-ring stall alarm before any flash write can open a
+    // stall bracket.
+    output_rings_stall_init();
+
+    // Bench clock/audio-path diagnostics: enable the TX starvation monitors
+    // and seed the timing baselines.  No-op when DSPI_CLOCK_DIAG is 0.
+    clock_diag_init();
+
+    // Live latency state for the default option until the stored one loads
+    // (after preset_boot_load below); nothing streams before then.
+    output_latency_apply(48000u, INPUT_SOURCE_USB);
+
     // [CRITICAL FIX]
     // Initialize USB/SPDIF *BEFORE* PDM.
     // SPDIF requires DMA Channel 0 (hardcoded in config).
@@ -1704,40 +1750,11 @@ void core0_init() {
     nominal_feedback_10_14 = ((uint64_t)audio_state.freq << 14) / 1000;
     feedback_10_14 = nominal_feedback_10_14;
 
-    // Assert USB SOF cannot be preempted by DMA IRQs — required for
-    // the non-atomic multi-field read in usb_sof_irq() to be safe.
-    assert(NVIC_GetPriority(USBCTRL_IRQ) <= NVIC_GetPriority(DMA_IRQ_0 + PICO_AUDIO_SPDIF_DMA_IRQ));
-    assert(NVIC_GetPriority(USBCTRL_IRQ) <= NVIC_GetPriority(DMA_IRQ_0 + PICO_AUDIO_I2S_DMA_IRQ));
-
     // Load preset from flash.  Always selects a preset (factory defaults if
     // the target slot is empty).  Migrates legacy data on first boot.
     preset_boot_load();
-
-    // DAC hardware mute init.  Must come AFTER preset_boot_load() so the
-    // directory's persisted config (mute pin assignments, polarity, hold
-    // time) is available; the config arrives via preset_get_dac_hw_mute()
-    // which reads dir_cache.  Claims GPIOs and drives them to un-muted
-    // level per polarity.  No-op when feature is disabled in flash
-    // (factory-fresh state).
-    {
-        DacHwMuteConfig hw;
-        preset_get_dac_hw_mute(&hw);
-        dac_hw_mute_init(&hw);
-    }
-
-    // Sync MCK library state with the just-loaded globals.  usb_sound_card_init()
-    // (above) called audio_i2s_mck_setup() with the boot-default pin; if the
-    // preset specifies a different mck_pin or wants mck_enabled=true, the
-    // library would otherwise drive the wrong pin (or fail to start) once
-    // process_type_switches() below tries to enable MCK.  This is the
-    // sole boot-time apply-path sync point.
-    {
-        extern uint8_t  i2s_mck_pin;
-        extern bool     i2s_mck_enabled;
-        extern uint16_t i2s_mck_multiplier;
-        audio_i2s_mck_apply_state(i2s_mck_pin, i2s_mck_enabled,
-                                  audio_state.freq, i2s_mck_multiplier);
-    }
+    output_latency_request(preset_get_output_latency());
+    output_latency_apply(48000u, active_input_source);
 
     {
         uint32_t flags = save_and_disable_interrupts();
@@ -1745,39 +1762,24 @@ void core0_init() {
         dsp_update_delay_samples(48000.0f);
         restore_interrupts(flags);
 
-        // Apply output type + pin configuration from preset (before Core 1 starts).
-        // usb_sound_card_init() created all slots as SPDIF; convert any that the
-        // preset saved as I2S using process_type_switches() for correct master election.
+        // Apply output types and pins from the preset (before Core 1 starts).
+        // usb_sound_card_init() created every slot as SPDIF on the default
+        // pins and set MCK up on its default pin; this also syncs MCK.
         {
-            extern uint8_t output_types[];
-            extern uint8_t output_pins[];
-            extern audio_spdif_instance_t *spdif_instance_ptrs[];
-
-            // Build change mask for slots that need I2S + apply SPDIF pin changes
-            uint8_t boot_mask = 0;
-            uint8_t boot_types[NUM_SPDIF_INSTANCES];
-            for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-                boot_types[i] = output_types[i];
-                if (output_types[i] == OUTPUT_TYPE_I2S) {
-                    boot_mask |= (1u << i);
-                } else {
-                    // SPDIF slot — apply pin config if changed
-                    if (output_pins[i] != spdif_instance_ptrs[i]->pin) {
-                        audio_spdif_set_enabled(spdif_instance_ptrs[i], false);
-                        audio_spdif_change_pin(spdif_instance_ptrs[i], output_pins[i]);
-                        audio_spdif_set_enabled(spdif_instance_ptrs[i], true);
-                    }
-                }
-            }
-
-            // Temporarily mark all slots as SPDIF (they were set up as SPDIF at init).
-            // process_type_switches() compares against output_types[] to detect changes.
+            uint8_t boot_live_types[NUM_SPDIF_INSTANCES];
             for (int i = 0; i < NUM_SPDIF_INSTANCES; i++)
-                output_types[i] = OUTPUT_TYPE_SPDIF;
-
-            if (boot_mask)
-                process_type_switches(boot_mask, boot_types);
+                boot_live_types[i] = OUTPUT_TYPE_SPDIF;
+            apply_restored_outputs(boot_live_types);
         }
+    }
+
+    // DAC hardware mute init: after preset_boot_load() (its config lives in
+    // dir_cache) and after the output pins settle, so no slot release can
+    // take back a GPIO this claims.
+    {
+        DacHwMuteConfig hw;
+        preset_get_dac_hw_mute(&hw);
+        dac_hw_mute_init(&hw);
     }
 
 #if PICO_RP2350
@@ -1789,7 +1791,7 @@ void core0_init() {
     // Initial loudness table computation (uses loaded or default params)
     loudness_recompute_table(loudness_ref_spl, loudness_intensity_pct, 48000.0f);
     if (loudness_enabled && loudness_active_table) {
-        audio_set_volume(audio_state.volume);  // Re-select loudness coefficients
+        current_loudness_coeffs = loudness_active_table[effective_vol_index];
     }
 
     // Initial volume leveller setup (uses loaded or default params)
@@ -1799,6 +1801,15 @@ void core0_init() {
 
     // Initial psychoacoustic bass setup (uses loaded or default params)
     psybass_apply_config((const PsybassConfig *)&psybass_config, 48000.0f);
+
+    // Initial subharmonic synthesizer setup (uses loaded or default params)
+    subharm_apply_config((const SubharmConfig *)&subharm_config, 48000.0f);
+
+    // Initial tube preamp setup (uses loaded or default params)
+    tube_apply_config((const TubeConfig *)&tube_config, 48000.0f);
+
+    // Initial output limiter setup; the delay engages via the main loop.
+    limiter_apply_config(48000.0f);
 
 #if PICO_RP2350
     // Initial upmixer setup (uses loaded or default params)
@@ -1878,8 +1889,8 @@ void core0_init() {
         // path that sets the source directly before we get here.
         //
         // Bring up the input with the rate applied but outputs left muted;
-        // the main-loop I2S block prefills the consumer pools to 50% then
-        // enables in sync (same handshake as the runtime switch).
+        // the main-loop I2S block prefills the rings to the target then enables in
+        // sync (same handshake as the runtime switch).
         prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
         i2s_input_bringup_prefill();
     }
@@ -1929,6 +1940,212 @@ void core0_init() {
     // notify_init so its dispatched writes notify normally.  Pot/switch
     // boot-sync dispatches fire from the first main-loop ticks, not here.
     control_surfaces_init();
+    rta_init();
+}
+
+// A main-loop delivery point (current_architecture.md "Delivery points").
+static void deliver_stream_input(void) {
+    pipeline_service_producer(true);
+}
+
+// Lock, prefill and signal-loss handshakes of the active input. Once per main
+// loop pass, ahead of the delivery poll (pipeline_service_producer).
+static void input_service_handshakes(void) {
+    // In non-USB modes, defensively flush so any packet pushed by the ISR
+    // in the brief window straddling an active_input_source change can't
+    // sit stale until the next USB→x switch.
+    if (active_input_source != INPUT_SOURCE_USB) {
+        usb_audio_flush_ring();
+    }
+
+    if (input_source_is_spdif(active_input_source)) {
+        SpdifInputState rx_state = spdif_input_get_state();
+
+        // Lock acquired: drain outputs, seed the VCXO, prefill, then start. The DAC
+        // mute hold armed by prepare_pipeline_reset() must complete BEFORE the drain
+        // stops the output clocks; the seed waits for a usable rate window.
+        if (rx_state == SPDIF_INPUT_LOCKED && preset_loading && !spdif_prefilling
+                && dac_hw_mute_hold_elapsed() && spdif_input_seed_ready()) {
+            spdif_input_check_rate_change();
+            // Disable outputs and drain consumer buffers so they can
+            // be prefilled with real audio before playback begins.
+            drain_and_disable_outputs();
+            // Step sys_clk to the source while every output clock is stopped.
+            spdif_input_seed_servo();
+            preset_loading = false;
+            preset_mute_counter = 0;
+            spdif_prefilling = true;
+            spdif_input_discard_queued();   // prefill starts from live input
+        } else if (rx_state == SPDIF_INPUT_LOCKED && preset_loading && !spdif_prefilling) {
+            // Muted blocks keep flowing while this waits and burn preset_mute_counter;
+            // left to expire it clears preset_loading and this branch never fires.
+            uint32_t floor_samples = samples_for_duration_ms(
+                audio_state.freq ? audio_state.freq : 48000u, PIPELINE_OP_MUTE_FLOOR_MS);
+            if (preset_mute_counter < floor_samples) preset_mute_counter = floor_samples;
+        }
+
+        // Prefill: wait for the slot 0 ring to reach the target fill before enabling outputs
+        if (spdif_prefilling) {
+            if (slot_fill_at_target(0)) {
+                enable_outputs_in_sync();
+                spdif_prefilling = false;
+                // This flow skips complete_pipeline_reset(), so this is the only
+                // release of the DAC mute it armed (else XSMT stays asserted).
+                // Clocks must be running first (Phase 4 order, current_architecture.md).
+                dac_hw_mute_release();
+            }
+        }
+
+        // Handle lock loss: mute output immediately
+        if (rx_state == SPDIF_INPUT_RELOCKING && !preset_loading && !spdif_prefilling) {
+            prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+            spdif_prefilling = false;
+            pipeline_reset_cpu_metering();
+        }
+    }
+
+#if PICO_RP2350
+    // ADAT input.  Both clock modes run the SPDIF-style
+    // lock-gated flow: frame sync must be found and verified before audio
+    // flows, and outputs prefill against real input audio.  Master mode
+    // simply has no rate detection or servo behind the same states.
+    else if (active_input_source == INPUT_SOURCE_ADAT) {
+        AdatInputState ad_state = adat_input_get_state();
+
+        // Lock acquired: drain outputs, prefill, then start (same gating
+        // as the SPDIF block; see its comment for the DAC-mute hold).
+        // In slave mode a detected-rate mismatch defers a rate change
+        // instead; prefill re-triggers once the pipeline rate matches.
+        if (ad_state == ADAT_INPUT_LOCKED && preset_loading && !adat_prefilling
+                && dac_hw_mute_hold_elapsed()) {
+            if (!adat_input_check_rate_change()) {
+                drain_and_disable_outputs();
+                preset_loading = false;
+                preset_mute_counter = 0;
+                adat_prefilling = true;
+                adat_input_discard_queued();   // prefill starts from live input
+            }
+        }
+
+        // The LOCKED gate matters (mirrors the I2S slave prefill): never
+        // enable outputs against a receiver that lost sync mid-prefill.
+        if (adat_prefilling && ad_state == ADAT_INPUT_LOCKED &&
+            slot_fill_at_target(0)) {
+            enable_outputs_in_sync();
+            adat_prefilling = false;
+            // Release the DAC hardware mute now that clocks are running
+            // (Phase 4 ordering, same as the SPDIF prefill path).
+            dac_hw_mute_release();
+        }
+
+        // Sync or signal loss: mute. No receiver restart is needed
+        // (unlike the I2S slave's stalled wait-driven SMs): the RX PIO
+        // free-runs and the poll re-acquires frame sync in software.
+        if (ad_state == ADAT_INPUT_RELOCKING && !preset_loading) {
+            prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+            pipeline_reset_cpu_metering();
+        }
+    }
+#endif
+
+    else if (active_input_source == INPUT_SOURCE_I2S &&
+             i2s_clock_mode == I2S_CLOCK_MODE_SLAVE) {
+        // Clock-slave mode: SPDIF-style lock-gated flow. Outputs stay muted
+        // until the external rate locks; the input keeps producing through the
+        // prefill (its clocks never stop), so the rings fill with real audio.
+        i2s_slave_poll();
+        I2sSlaveState sl_state = i2s_slave_get_state();
+
+        if (sl_state == I2S_SLAVE_LOCKED && preset_loading && !i2s_prefilling
+                && dac_hw_mute_hold_elapsed()) {
+            if (!i2s_slave_check_rate_change()) {
+                drain_and_disable_outputs();
+                preset_loading = false;
+                preset_mute_counter = 0;
+                i2s_prefilling = true;
+                i2s_input_discard_queued();   // prefill starts from live input
+            }
+            // else: the deferred rate change restarts the input; prefill
+            // re-triggers when it re-locks at the new pipeline rate.
+        }
+
+        // LOCKED gate: never enable against a possibly misframed RX. This is a
+        // deliberate second start after complete_pipeline_reset()'s possibly
+        // ungated one, and is what re-establishes the inter-type offset: do not
+        // optimise it away.
+        if (i2s_prefilling && sl_state == I2S_SLAVE_LOCKED &&
+            slot_fill_at_target(0)) {
+            enable_outputs_in_sync();
+            i2s_prefilling = false;
+            // Release the DAC hardware mute now that clocks are running
+            // (Phase 4 ordering, same as the SPDIF prefill path).
+            dac_hw_mute_release();
+        }
+
+        // Clock loss or rate change: mute if not already, then ALWAYS restart
+        // the receiver so its SMs re-frame on the returning clocks. Never skip
+        // the restart while preset_loading is set, or RELOCKING could re-acquire
+        // LOCKED with a misframed receiver. One-shot: it re-arms into ACQUIRING.
+        if (sl_state == I2S_SLAVE_RELOCKING) {
+            if (!preset_loading) {
+                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+                pipeline_reset_cpu_metering();
+            }
+            i2s_input_stop();
+            i2s_input_start(i2s_input_should_be_master());
+        }
+    }
+    // Master clock mode: no lock and no servo (the input runs on our own
+    // clock), but the same prefill handshake as S/PDIF, triggered by
+    // preset_loading and starting once the DAC-mute hold has elapsed.
+    else if (active_input_source == INPUT_SOURCE_I2S) {
+        bool i2s_master = i2s_input_is_clock_master();
+
+        if (preset_loading && !i2s_prefilling && dac_hw_mute_hold_elapsed()) {
+            // Disable outputs and reset their rings so they can be
+            // prefilled before playback begins.
+            drain_and_disable_outputs();
+            preset_loading = false;
+            preset_mute_counter = 0;
+            i2s_prefilling = true;
+            i2s_input_discard_queued();   // prefill starts from live input
+        }
+
+        if (i2s_prefilling &&
+            slot_fill_at_target(0)) {
+            enable_outputs_in_sync();
+            i2s_prefilling = false;
+            // Release the DAC hardware mute now that clocks are running
+            // (Phase 4 ordering, same as the SPDIF prefill path).
+            dac_hw_mute_release();
+        } else if (i2s_prefilling && !i2s_master) {
+            // Slave role: the drain stopped the output clock master that clocks
+            // this input, so it produces nothing; prefill with silence until
+            // enable_outputs_in_sync() restarts the clocks and re-phases the
+            // input (i2s_input_resync). The master role fills with real audio.
+            i2s_input_prefill_silence(output_ring_block_cap);
+        }
+    }
+}
+
+// Clock servo of the active input, once per pass. Each servo gates its own tick
+// on time (INPUT_SERVO_TICK_US).
+static void input_service_servos(void) {
+    if (input_source_is_spdif(active_input_source)) {
+        // Hold while muted or prefilling: the fill term would steer on rings that
+        // are stopped or filling from empty. The lock-time seed sets the trim.
+        if (!preset_loading && !spdif_prefilling)
+            spdif_input_update_clock_servo();
+    }
+#if PICO_RP2350
+    else if (active_input_source == INPUT_SOURCE_ADAT) {
+        adat_input_update_clock_servo();   // slave mode + LOCKED only
+    }
+#endif
+    else if (active_input_source == INPUT_SOURCE_I2S &&
+             i2s_clock_mode == I2S_CLOCK_MODE_SLAVE) {
+        i2s_slave_update_clock_servo();
+    }
 }
 
 int main(void) {
@@ -1948,23 +2165,32 @@ int main(void) {
     while (1) {
         // Update watchdog
         watchdog_update();
+        LOOP_PROF(LP_HEAD);
+
+        // Bench diagnostics: cheap per-iteration sampling (fc0 service, loop
+        // gap, min consumer fill, PWM-pacer movement).  No-op when the flag
+        // is 0.
+        clock_diag_sample();
 
         // TinyUSB device task — processes enumeration, control transfers, and
         // deferred bus events.  Must be called at least once per main-loop
         // iteration.  Audio RX and feedback tx happen from USB IRQ via our
         // UAC1 class driver callbacks, so tud_task() is not latency-critical
         // for the audio stream itself.
+        LOOP_PROF(LP_USB_VENDOR);
         tud_task();
 
         // Fire any queued device→host notifications to EP 0x83.  Emit is
         // deferred from update_master_volume() to here so we never call
         // usbd_edpt_xfer from within a control-transfer DATA stage.
+        LOOP_PROF(LP_NOTIFY);
         usb_notify_tick();
 
         // External control transports: parse any complete UART/I2C frames
         // and dispatch them through the shared vendor-command surface.
         // Both are cheap no-ops while disabled and never block; heavy work
         // (bulk apply, flash) stays on the existing deferred paths below.
+        LOOP_PROF(LP_TRANSPORTS);
         uart_ctrl_poll();
         i2c_ctrl_poll();
 
@@ -1978,246 +2204,44 @@ int main(void) {
         // branches when no deadline is in flight (the steady state).
         dac_hw_mute_tick();
 
+        // Stream input is delivered between every segment that can run long
+        // (host commands, housekeeping, a background step, deferred work), so
+        // two of them never add up into one input gap (current_architecture.md
+        // "Delivery points").
+        LOOP_PROF(LP_DELIVERY_HOST);
+        deliver_stream_input();
+
         // Control Surfaces poll: debounce buttons/switches, decode encoders,
         // read pots, drive LEDs.  Internally throttled to 1 kHz; immediate
         // no-op while no binding is active.
+        LOOP_PROF(LP_CS_TICK);
         control_surfaces_tick();
 
         // Test-signal generator: apply staged configs and emit deferred
-        // notifications, then drive the pipeline with generator blocks when
-        // no input source is streaming.  Both are immediate no-ops while the
-        // generator is idle.
+        // notifications.  Its blocks are pumped at the delivery points
+        // (pipeline_service_producer).  Immediate no-op while idle.
+        LOOP_PROF(LP_SIGGEN);
         siggen_service();
-        siggen_pump();
 
-        // Drain USB audio ring — highest priority (only when USB is active input).
-        // USB ISR pushes raw packets into the ring; we run the full DSP
-        // pipeline here in main-loop context instead of USB IRQ context.
-        // In non-USB modes, defensively flush so any packet pushed by the ISR
-        // in the brief window straddling an active_input_source change can't
-        // sit stale until the next USB→x switch.
-        if (active_input_source == INPUT_SOURCE_USB) {
-            usb_audio_drain_ring();
-        } else {
-            usb_audio_flush_ring();
-        }
 
-        // Poll SPDIF input when active
-        if (input_source_is_spdif(active_input_source)) {
-            SpdifInputState rx_state = spdif_input_get_state();
+        // Spectrum analyser: apply staged config, liveness, auto-off. Its
+        // transform runs as a background job.  Immediate no-op while idle.
+        LOOP_PROF(LP_RTA);
+        rta_service();
 
-            // Handle lock acquisition: drain outputs, prefill, then start.
-            // Gated on dac_hw_mute_hold_elapsed() so the DAC hardware-mute
-            // hold armed by prepare_pipeline_reset() (on the USB->SPDIF
-            // switch, boot-into-SPDIF, or re-lock) completes BEFORE
-            // drain_and_disable_outputs() stops the output clocks.  In the
-            // normal case lock takes far longer than hold_ms so this is
-            // already satisfied; the guard only adds a few non-blocking
-            // poll iterations on an instant re-lock.  Returns true with
-            // zero latency when the feature is disabled.
-            if (rx_state == SPDIF_INPUT_LOCKED && preset_loading && !spdif_prefilling
-                    && dac_hw_mute_hold_elapsed()) {
-                spdif_input_check_rate_change();
-                // Disable outputs and drain consumer buffers so they can
-                // be prefilled with real audio before playback begins.
-                drain_and_disable_outputs();
-                preset_loading = false;
-                preset_mute_counter = 0;
-                spdif_prefilling = true;
-            }
+        LOOP_PROF(LP_INPUT);
+        input_service_handshakes();
+        deliver_stream_input();
+        input_service_servos();
 
-            // Prefill: wait for consumer buffers to reach 50% before enabling outputs
-            if (spdif_prefilling) {
-                if (get_slot_consumer_fill(0) >= SPDIF_CONSUMER_BUFFER_COUNT / 2) {
-                    enable_outputs_in_sync();
-                    spdif_prefilling = false;
-                    // Release the DAC hardware mute that prepare_pipeline_reset()
-                    // asserted on the USB→SPDIF switch (or boot-into-SPDIF, or
-                    // re-lock after lock loss).  The SPDIF lock-acquisition flow
-                    // intentionally skips complete_pipeline_reset() so output stays
-                    // muted until lock + prefill complete; without this release the
-                    // XSMT pin would stay asserted indefinitely and the DAC's analog
-                    // stage would never un-mute.  Order matches complete_pipeline_reset()
-                    // Phase 4: clocks running (enable_outputs_in_sync above) BEFORE
-                    // mute release begins, so either immediate deassert or the
-                    // delayed release_ms deadline happens with valid BCK/LRCLK.
-                    dac_hw_mute_release();
-                }
-            }
+        // One budgeted step of long background work (analyser transform,
+        // loudness rebuild, Control Surfaces revert); see bg_job.h.
+        LOOP_PROF(LP_BG_JOBS);
+        bg_run_one();
+        LOOP_PROF(LP_DELIVERY_BG);
+        deliver_stream_input();
 
-            // Handle lock loss: mute output immediately
-            if (rx_state == SPDIF_INPUT_RELOCKING && !preset_loading && !spdif_prefilling) {
-                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-                spdif_prefilling = false;
-                pipeline_reset_cpu_metering();
-            }
-
-            // Read FIFO audio and feed DSP pipeline
-            spdif_input_poll();
-
-            // Adjust output PIO dividers to track SPDIF input clock
-            spdif_input_update_clock_servo();
-        }
-
-#if PICO_RP2350
-        // Poll ADAT input when active.  Both clock modes run the SPDIF-style
-        // lock-gated flow: frame sync must be found and verified before audio
-        // flows, and outputs prefill against real input audio.  Master mode
-        // simply has no rate detection or servo behind the same states.
-        else if (active_input_source == INPUT_SOURCE_ADAT) {
-            AdatInputState ad_state = adat_input_get_state();
-
-            // Lock acquired: drain outputs, prefill, then start (same gating
-            // as the SPDIF block; see its comment for the DAC-mute hold).
-            // In slave mode a detected-rate mismatch defers a rate change
-            // instead; prefill re-triggers once the pipeline rate matches.
-            if (ad_state == ADAT_INPUT_LOCKED && preset_loading && !adat_prefilling
-                    && dac_hw_mute_hold_elapsed()) {
-                if (!adat_input_check_rate_change()) {
-                    drain_and_disable_outputs();
-                    preset_loading = false;
-                    preset_mute_counter = 0;
-                    adat_prefilling = true;
-                }
-            }
-
-            // The LOCKED gate matters (mirrors the I2S slave prefill): never
-            // enable outputs against a receiver that lost sync mid-prefill.
-            if (adat_prefilling && ad_state == ADAT_INPUT_LOCKED &&
-                get_slot_consumer_fill(0) >= SPDIF_CONSUMER_BUFFER_COUNT / 2) {
-                enable_outputs_in_sync();
-                adat_prefilling = false;
-                // Release the DAC hardware mute now that clocks are running
-                // (Phase 4 ordering, same as the SPDIF prefill path).
-                dac_hw_mute_release();
-            }
-
-            // Sync or signal loss: mute. No receiver restart is needed
-            // (unlike the I2S slave's stalled wait-driven SMs): the RX PIO
-            // free-runs and the poll re-acquires frame sync in software.
-            if (ad_state == ADAT_INPUT_RELOCKING && !preset_loading) {
-                prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-                pipeline_reset_cpu_metering();
-            }
-
-            // Rate machine + sync search + decode + pipeline feed
-            adat_input_poll();
-
-            // Slave mode + LOCKED only; cheap no-op otherwise
-            adat_input_update_clock_servo();
-        }
-#endif
-
-        // Poll I2S input when active.
-        else if (active_input_source == INPUT_SOURCE_I2S &&
-                 i2s_clock_mode == I2S_CLOCK_MODE_SLAVE) {
-            // Clock-slave mode: SPDIF-style lock-gated flow.  The external
-            // master owns BCK/LRCLK, so outputs stay muted/drained until the
-            // measured external rate locks; the input keeps producing during
-            // the prefill (its clocks never stop), so the pools fill with
-            // real audio like the SPDIF path.
-            i2s_slave_poll();
-            I2sSlaveState sl_state = i2s_slave_get_state();
-
-            if (sl_state == I2S_SLAVE_LOCKED && preset_loading && !i2s_prefilling
-                    && dac_hw_mute_hold_elapsed()) {
-                if (!i2s_slave_check_rate_change()) {
-                    drain_and_disable_outputs();
-                    preset_loading = false;
-                    preset_mute_counter = 0;
-                    i2s_prefilling = true;
-                }
-                // else: the deferred rate change restarts the input; prefill
-                // re-triggers when it re-locks at the new pipeline rate.
-            }
-
-            // The LOCKED gate matters: if clocks drop mid-prefill the fill
-            // must not re-enable outputs against a possibly misframed RX;
-            // the RELOCKING restart below re-frames everything first.  This
-            // enable is a deliberate second start after the one inside any
-            // preceding complete_pipeline_reset(): the reset's start may
-            // have been ungated (clocks absent), so the gated re-enable
-            // here is what actually re-establishes the inter-type offset.
-            // Do not "optimize" it away.
-            if (i2s_prefilling && sl_state == I2S_SLAVE_LOCKED &&
-                get_slot_consumer_fill(0) >= SPDIF_CONSUMER_BUFFER_COUNT / 2) {
-                enable_outputs_in_sync();
-                i2s_prefilling = false;
-                // Release the DAC hardware mute now that clocks are running
-                // (Phase 4 ordering, same as the SPDIF prefill path).
-                dac_hw_mute_release();
-            }
-
-            // Clock loss or external rate change: mute (if not already
-            // muted), then ALWAYS restart the receiver so its SMs (possibly
-            // stalled mid-word) re-frame on the returning clocks; the
-            // prefill's enable_outputs_in_sync() re-frames the external-clock
-            // TX SMs the same way.  The restart must not be skipped while
-            // preset_loading is set (startup mute hold, armed rate change):
-            // RELOCKING could otherwise re-acquire straight to LOCKED with a
-            // misframed receiver.  Covers loss during an in-flight prefill
-            // too (prepare_pipeline_reset clears i2s_prefilling).  One-shot:
-            // the restart re-arms measurement into ACQUIRING.
-            if (sl_state == I2S_SLAVE_RELOCKING) {
-                if (!preset_loading) {
-                    prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
-                    pipeline_reset_cpu_metering();
-                }
-                i2s_input_stop();
-                i2s_input_start(i2s_input_should_be_master());
-            }
-
-            // Process audio only when LOCKED (mirrors the SPDIF poll's lock
-            // gate): pre-lock the measured rate may not match the pipeline
-            // rate, and producing would also drain the soft-mute counter
-            // before the prefill drain runs.  The RX DMA ring free-runs and
-            // self-wraps meanwhile; the prefill starts from freshly drained
-            // pools, so nothing stale is played.
-            if (sl_state == I2S_SLAVE_LOCKED) {
-                i2s_input_poll();
-            }
-            i2s_slave_update_clock_servo();
-        }
-        // Master clock mode: no lock handling and no clock servo (the input
-        // is synchronous to our own clock domain), but it DOES use the same
-        // prefill handshake as SPDIF so outputs start against a 50% consumer
-        // fill instead of whatever low level the startup transient leaves.
-        // Trigger is preset_loading (set by every disruptive op via
-        // prepare_pipeline_reset); there is no lock to wait for, so prefill
-        // begins as soon as the DAC-mute hold has elapsed.
-        else if (active_input_source == INPUT_SOURCE_I2S) {
-            bool i2s_master = i2s_input_is_clock_master();
-
-            if (preset_loading && !i2s_prefilling && dac_hw_mute_hold_elapsed()) {
-                // Disable outputs and drain consumer pools so they can be
-                // prefilled before playback begins.
-                drain_and_disable_outputs();
-                preset_loading = false;
-                preset_mute_counter = 0;
-                i2s_prefilling = true;
-            }
-
-            if (i2s_prefilling &&
-                get_slot_consumer_fill(0) >= SPDIF_CONSUMER_BUFFER_COUNT / 2) {
-                enable_outputs_in_sync();
-                i2s_prefilling = false;
-                // Release the DAC hardware mute now that clocks are running
-                // (Phase 4 ordering, same as the SPDIF prefill path).
-                dac_hw_mute_release();
-            } else if (i2s_prefilling && !i2s_master) {
-                // Slave role: the drain above stopped the I2S output clock
-                // master that supplies the input's BCK/LRCLK, so the input
-                // produces no samples and i2s_input_poll() cannot fill the
-                // pools. Synthesize a silent block instead; real audio resumes
-                // after enable_outputs_in_sync() restarts the clock master and
-                // re-phases the input ring (i2s_input_resync). Master role
-                // self-clocks and fills with real audio via the poll below.
-                i2s_input_prefill_silence(192);
-            }
-
-            i2s_input_poll();
-        }
-
+        LOOP_PROF(LP_FLASH_SETS);
         // Handle deferred flash SET commands (fire-and-forget, no result).
         // Atomic snapshot: briefly disable IRQs to copy payload + clear flag,
         // preventing the USB ISR from overwriting payload mid-read.
@@ -2263,6 +2287,28 @@ int main(void) {
                     printf("preset_set_startup failed: mode=%u slot=%u err=%u\n",
                            (unsigned)mode, (unsigned)slot, (unsigned)status);
                 }
+            }
+
+            if (input_source_names_pending()) {
+                prepare_flash_write_operation();
+                input_source_names_apply_pending();
+                complete_flash_write_operation_full();
+            }
+
+            // Latency: the full completion restarts every output at the new
+            // target together, so slot alignment is untouched by the change.
+            // Pending stays set until then, so a host can tell when it landed.
+            if (flash_set_output_latency_pending) {
+                uint8_t id = flash_set_output_latency_id;
+                prepare_flash_write_operation();
+                preset_set_output_latency(id);
+                output_latency_request(id);
+                output_latency_apply(audio_state.freq, active_input_source);
+                dsp_update_delay_samples((float)audio_state.freq);   // sub alignment
+                complete_flash_write_operation_full();
+                uint32_t f = save_and_disable_interrupts();
+                if (flash_set_output_latency_id == id) flash_set_output_latency_pending = false;
+                restore_interrupts(f);
             }
 
             extern volatile bool flash_set_output_config_mode_pending;
@@ -2345,95 +2391,196 @@ int main(void) {
                 }
             }
 
-            // Control Surfaces binding SET (deferred).  Live-only preview:
-            // apply does the GPIO/ADC claims but no flash; a successful apply
-            // just marks the live config dirty.  REQ_CS_SAVE persists the
-            // whole config later; REQ_CS_REVERT discards the preview.
-            if (cs_set_binding_pending) {
-                CsBinding b;
-                uint8_t slot;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(&b, (const void *)&cs_set_binding_val, sizeof(b));
-                slot = cs_set_binding_slot;
-                cs_set_binding_pending = false;
-                restore_interrupts(f);
-                uint8_t status = control_surfaces_apply_binding(slot, &b);
-                cs_last_status = status;
-                cs_last_slot = slot;
-                if (status == PIN_CONFIG_SUCCESS) {
-                    control_surfaces_set_dirty(true);
+            // Control Surfaces deferred requests wait, still pending, while a
+            // revert job reloads the stored config (control_surfaces_busy()).
+            if (!control_surfaces_busy()) {
+                // Control Surfaces binding SET (deferred).  Live-only preview:
+                // apply does the GPIO/ADC claims but no flash; a successful apply
+                // just marks the live config dirty.  REQ_CS_SAVE persists the
+                // whole config later; REQ_CS_REVERT discards the preview.
+                if (cs_set_binding_pending) {
+                    CsBinding b;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&b, (const void *)&cs_set_binding_val, sizeof(b));
+                    slot = cs_set_binding_slot;
+                    cs_set_binding_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_binding(slot, &b);
+                    cs_last_status = status;
+                    cs_last_slot = slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
                 }
-            }
 
-            // Control Surfaces slot-name SET (deferred).  Live-only preview
-            // like the binding SET: update the live name table, mark dirty,
-            // no flash.  Slot range was validated at the vendor handler.
-            if (cs_set_name_pending) {
-                char name[CS_NAME_LEN];
-                uint8_t slot;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(name, cs_set_name_val, sizeof(name));
-                slot = cs_set_name_slot;
-                cs_set_name_pending = false;
-                restore_interrupts(f);
-                uint8_t status = control_surfaces_apply_name(slot, name);
-                cs_last_status = status;
-                cs_last_slot = slot;
-                if (status == PIN_CONFIG_SUCCESS) {
-                    control_surfaces_set_dirty(true);
+                // Control Surfaces slot-name SET (deferred).  Live-only preview
+                // like the binding SET: update the live name table, mark dirty,
+                // no flash.  Slot range was validated at the vendor handler.
+                if (cs_set_name_pending) {
+                    char name[CS_NAME_LEN];
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(name, cs_set_name_val, sizeof(name));
+                    slot = cs_set_name_slot;
+                    cs_set_name_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_name(slot, name);
+                    cs_last_status = status;
+                    cs_last_slot = slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
                 }
-            }
 
-            // Control Surfaces IR-command SET (deferred).  Live-only preview
-            // like the binding SET: apply the command, mark dirty on success,
-            // no flash.  Sub-slot is reported as 0x80 | slot in cs_last_slot.
-            if (cs_set_ir_cmd_pending) {
-                IrCommand c;
-                uint8_t slot;
-                uint32_t f = save_and_disable_interrupts();
-                memcpy(&c, (const void *)&cs_set_ir_cmd_val, sizeof(c));
-                slot = cs_set_ir_cmd_slot;
-                cs_set_ir_cmd_pending = false;
-                restore_interrupts(f);
-                uint8_t status = control_surfaces_apply_ir_cmd(slot, &c);
-                cs_last_status = status;
-                cs_last_slot = 0x80 | slot;
-                if (status == PIN_CONFIG_SUCCESS) {
-                    control_surfaces_set_dirty(true);
+                // Control Surfaces IR-command SET (deferred).  Live-only preview
+                // like the binding SET: apply the command, mark dirty on success,
+                // no flash.  Sub-slot is reported as 0x80 | slot in cs_last_slot.
+                if (cs_set_ir_cmd_pending) {
+                    IrCommand c;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&c, (const void *)&cs_set_ir_cmd_val, sizeof(c));
+                    slot = cs_set_ir_cmd_slot;
+                    cs_set_ir_cmd_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_ir_cmd(slot, &c);
+                    cs_last_status = status;
+                    cs_last_slot = 0x80 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
                 }
-            }
 
-            // Control Surfaces SAVE (deferred).  Persist the whole live
-            // config (bindings + IR commands + slot names) in one directory
-            // flash write, then clear the dirty preview flag on success.
-            if (cs_save_pending) {
-                uint32_t f = save_and_disable_interrupts();
-                cs_save_pending = false;
-                restore_interrupts(f);
-                prepare_flash_write_operation();
-                uint8_t rc = preset_set_cs_all(control_surfaces_config(),
-                                               control_surfaces_ir_config(),
-                                               control_surfaces_names());
-                complete_flash_write_operation_full();
-                cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS
-                                                   : CS_STATUS_FLASH_ERROR;
-                cs_last_slot = 0xFF;
-                if (rc == PRESET_OK) {
-                    control_surfaces_set_dirty(false);
+                // Control Surfaces group SET (deferred).  Live-only preview like
+                // the binding SET; the apply re-validates dependent bindings and
+                // may take some down.  Groups report as 0x40 | idx.
+                if (cs_set_group_pending) {
+                    CsGroup g;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&g, (const void *)&cs_set_group_val, sizeof(g));
+                    slot = cs_set_group_slot;
+                    cs_set_group_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_group(slot, &g);
+                    cs_last_status = status;
+                    cs_last_slot = 0x40 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
                 }
-            }
 
-            // Control Surfaces REVERT (deferred).  Re-apply the stored config
-            // from the directory RAM cache (GPIO reclaims, no flash) and drop
-            // the dirty preview flag.
-            if (cs_revert_pending) {
-                uint32_t f = save_and_disable_interrupts();
-                cs_revert_pending = false;
-                restore_interrupts(f);
-                control_surfaces_revert();
-                control_surfaces_set_dirty(false);
-                cs_last_status = PIN_CONFIG_SUCCESS;
-                cs_last_slot = 0xFF;
+                // Control Surfaces macro header SET (deferred).  Name and step
+                // count only; the steps come through their own handoff below.
+                // Macros report as 0x60 | idx.
+                if (cs_set_macro_hdr_pending) {
+                    CsMacroHeaderWire h;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&h, (const void *)&cs_set_macro_hdr_val, sizeof(h));
+                    slot = cs_set_macro_hdr_slot;
+                    cs_set_macro_hdr_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_macro_header(slot, &h);
+                    cs_last_status = status;
+                    cs_last_slot = 0x60 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
+                }
+
+                // Control Surfaces macro step SET (deferred).  Macro and step
+                // indices were both range-checked at the vendor handler; the
+                // sequencer re-validates the record at fire time anyway.
+                if (cs_set_macro_step_pending) {
+                    CsMacroStep s;
+                    uint8_t slot, step;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&s, (const void *)&cs_set_macro_step_val, sizeof(s));
+                    slot = cs_set_macro_step_slot;
+                    step = cs_set_macro_step_idx;
+                    cs_set_macro_step_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_macro_step(slot, step, &s);
+                    cs_last_status = status;
+                    cs_last_slot = 0x60 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
+                }
+
+                // Control Surfaces display config SET (deferred).  The apply talks
+                // to the I2C display and repaints, so it must not run in the USB
+                // control path.  Device-global: reports as a bare 0x50.
+                if (cs_set_disp_cfg_pending) {
+                    CsDisplayCfg c;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&c, (const void *)&cs_set_disp_cfg_val, sizeof(c));
+                    cs_set_disp_cfg_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_display_cfg(&c);
+                    cs_last_status = status;
+                    cs_last_slot = 0x50;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
+                }
+
+                // Control Surfaces display page SET (deferred).  The page index was
+                // range-checked at the vendor handler.  Pages report as 0x50 | page.
+                if (cs_set_disp_page_pending) {
+                    CsDisplayPage p;
+                    uint8_t slot;
+                    uint32_t f = save_and_disable_interrupts();
+                    memcpy(&p, (const void *)&cs_set_disp_page_val, sizeof(p));
+                    slot = cs_set_disp_page_slot;
+                    cs_set_disp_page_pending = false;
+                    restore_interrupts(f);
+                    uint8_t status = control_surfaces_apply_display_page(slot, &p);
+                    cs_last_status = status;
+                    cs_last_slot = 0x50 | slot;
+                    if (status == PIN_CONFIG_SUCCESS) {
+                        control_surfaces_set_dirty(true);
+                    }
+                }
+
+                // Control Surfaces SAVE (deferred).  Persist the whole live config
+                // (bindings + IR commands + slot names + groups + macros + display
+                // config and pages) in one directory flash write, then clear the
+                // dirty preview flag on success.
+                if (cs_save_pending) {
+                    uint32_t f = save_and_disable_interrupts();
+                    cs_save_pending = false;
+                    restore_interrupts(f);
+                    // SAVED-mode aux slots fold their live values into their
+                    // binding's boot fields now, before the cfg is copied out.
+                    control_surfaces_aux_prepare_save();
+                    prepare_flash_write_operation();
+                    uint8_t rc = preset_set_cs_all(control_surfaces_config(),
+                                                   control_surfaces_ir_config(),
+                                                   control_surfaces_names(),
+                                                   control_surfaces_group_config(),
+                                                   control_surfaces_macro_config(),
+                                                   control_surfaces_display_flash());
+                    complete_flash_write_operation_full();
+                    cs_last_status = (rc == PRESET_OK) ? PIN_CONFIG_SUCCESS
+                                                       : CS_STATUS_FLASH_ERROR;
+                    cs_last_slot = 0xFF;
+                    if (rc == PRESET_OK) {
+                        control_surfaces_set_dirty(false);
+                    }
+                }
+
+                // Control Surfaces REVERT (deferred).  Starts the background job
+                // that re-applies the stored config (GPIO reclaims, no flash); its
+                // completion clears the dirty flag and posts SUCCESS.
+                if (cs_revert_pending) {
+                    uint32_t f = save_and_disable_interrupts();
+                    cs_revert_pending = false;
+                    restore_interrupts(f);
+                    control_surfaces_revert_begin();
+                }
             }
 
             // DAC hardware mute config update (deferred from USB ISR).
@@ -2470,6 +2617,7 @@ int main(void) {
             }
         }
 
+        LOOP_PROF(LP_EQ_UPDATES);
         // Handle EQ / crossover band parameter updates from USB.  The
         // pending_packet's `band` field is the wire band index (already
         // normalized at the vendor handler boundary — see
@@ -2541,9 +2689,14 @@ int main(void) {
 
             uint32_t flags = save_and_disable_interrupts();
             if (is_xover) {
-                xover_design_filter(&p, &xover_filters[p.channel][local],
-                                    (float)audio_state.freq);
-                xover_update_channel_bypass(p.channel);
+                // Input channels have no cascade storage; upstream handlers
+                // reject them, and this guard keeps a stray one in bounds.
+                if (p.channel >= CH_OUT_1) {
+                    uint8_t out = (uint8_t)(p.channel - CH_OUT_1);
+                    xover_design_filter(&p, &xover_filters[out][local],
+                                        (float)audio_state.freq);
+                    xover_update_output_bypass(out);
+                }
             } else {
                 dsp_compute_coefficients(&p, &filters[p.channel][p.band],
                                         (float)audio_state.freq);
@@ -2560,6 +2713,7 @@ int main(void) {
             restore_interrupts(flags);
         }
 
+        LOOP_PROF(LP_COEFF_UPDATES);
         // Handle sample rate changes.  Gated on the non-blocking DAC
         // hardware-mute hold; perform_rate_change()'s own
         // prepare_pipeline_reset() then engages the soft mute + Core 1 fence
@@ -2579,7 +2733,9 @@ int main(void) {
         // Handle loudness table recomputation
         if (loudness_recompute_pending) {
             loudness_recompute_pending = false;
-            loudness_recompute_table(loudness_ref_spl, loudness_intensity_pct, (float)audio_state.freq);
+            loudness_recompute_begin(loudness_ref_spl, loudness_intensity_pct, (float)audio_state.freq);
+        }
+        if (loudness_recompute_take_done()) {
             // Re-key the active coefficient pointer at the current
             // vol_index.  effective_vol_index is set in lock-step with
             // vol_mul by apply_vol_index_to_audio(), so this picks up
@@ -2613,6 +2769,30 @@ int main(void) {
             psybass_apply_config((const PsybassConfig *)&psybass_config, (float)audio_state.freq);
         }
 
+        // Handle subharmonic synthesizer coefficient updates: same publish
+        // model as psybass (NULL = disabled; per-output states reset by the
+        // pipeline whenever an output is skipped).
+        if (subharm_update_pending) {
+            subharm_update_pending = false;
+            subharm_apply_config((const SubharmConfig *)&subharm_config, (float)audio_state.freq);
+        }
+
+        // Handle tube preamp coefficient updates: same publish model as
+        // psybass (NULL = disabled; per-output states reset by the pipeline
+        // whenever an output is skipped).
+        if (tube_update_pending) {
+            tube_update_pending = false;
+            tube_apply_config((const TubeConfig *)&tube_config, (float)audio_state.freq);
+        }
+
+        // Output limiter: publish coefficients, then bring the lookahead delay
+        // into line with them (switched only in silence, spec 2.3).
+        if (limiter_update_pending) {
+            limiter_update_pending = false;
+            limiter_apply_config((float)audio_state.freq);
+        }
+        limiter_engage_service();
+
 #if PICO_RP2350
         // Handle upmixer coefficient updates: same double-buffer publish
         // model (NULL = disabled); processing state resets via upmix_park()
@@ -2634,6 +2814,7 @@ int main(void) {
             leveller_bypassed = !leveller_config.enabled;
         }
 
+        LOOP_PROF(LP_DEFERRED_OPS);
         // Handle USB stream restart (alt 0 -> alt > 0): re-lock all active output
         // pipelines so consumer fill/phase starts aligned after host re-prime.
         {
@@ -2675,6 +2856,7 @@ int main(void) {
                 // Generator state is strictly transient: a preset load always
                 // silences it (audio is already muted here, so no fade).
                 siggen_stop_immediate(SIGGEN_STOP_PRESET);
+                rta_restart();
 
                 extern uint8_t output_types[];
 
@@ -2697,7 +2879,7 @@ int main(void) {
                 bool suspended_spdif = false;
                 if (input_source_is_spdif(active_input_source) &&
                     spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                    spdif_input_stop();
+                    spdif_input_suspend();
                     spdif_prefilling = false;
                     suspended_spdif = true;
                 }
@@ -2723,63 +2905,20 @@ int main(void) {
                 // would be torn down and re-acquired twice, doubling the audible
                 // glitch on a preset switch that also flips an output type.
 
-                // Sync MCK library state with the freshly-applied preset
-                // globals.  Handles three transitions in one call:
-                //   • mck_pin changed → disable, change_pin, (re-)enable
-                //   • mck_enabled flipped → start or stop on current pin
-                //   • mck_enabled unchanged but multiplier/Fs changed →
-                //     glitchless DIV reload
-                // Any subsequent process_type_switches() may still gate
-                // MCK off if no I2S slots end up active, which is the
-                // pre-existing "auto-disable when no I2S" behaviour.
-                {
-                    extern uint8_t  i2s_mck_pin;
-                    extern bool     i2s_mck_enabled;
-                    extern uint16_t i2s_mck_multiplier;
-                    audio_i2s_mck_apply_state(i2s_mck_pin, i2s_mck_enabled,
-                                              audio_state.freq, i2s_mck_multiplier);
+                // Move the outputs to the loaded config (types, clocking, pins)
+                // in one transition; with nothing to move, finish as before.
+                if (!apply_restored_outputs(old_types)) {
+                    if (input_source_is_spdif(active_input_source)) {
+                        // SPDIF input: don't drain/re-enable the output pipeline.
+                        // The rings hold muted samples queued by the preset-mute
+                        // window; draining them would restart the outputs against
+                        // empty rings and produce pops or uneven fill. The rings
+                        // play on and stay silent until the mute envelope fades in.
+                        reset_usb_feedback_loop();
+                    } else {
+                        complete_pipeline_reset();
+                    }
                 }
-
-                // Build change mask for slots whose type changed
-                uint8_t change_mask = 0;
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-                    if (output_types[i] != old_types[i])
-                        change_mask |= (1u << i);
-                }
-
-                if (change_mask) {
-                    // preset_load() already wrote new types to output_types[].
-                    // Restore old types so process_type_switches() sees the
-                    // delta correctly (it compares against output_types[]).
-                    // RX is INACTIVE here (we suspended it pre-flash), so
-                    // process_type_switches' own RX management is a no-op
-                    // for this caller — we restart RX once below.
-                    uint8_t new_types[NUM_SPDIF_INSTANCES];
-                    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
-                    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-                    process_type_switches(change_mask, new_types);
-                } else if (input_source_is_spdif(active_input_source)) {
-                    // SPDIF input: don't drain/re-enable the output pipeline.
-                    // The pool holds muted samples queued by the preset-mute
-                    // window; draining them would force outputs to restart
-                    // against empty pools and produce pops/uneven fill.  Let
-                    // DMA resume chaining after the flash blackout and play
-                    // out silence until the mute envelope fades back in.
-                    reset_usb_feedback_loop();
-                } else {
-                    // No type changes — just resync pipelines
-                    complete_pipeline_reset();
-                }
-
-                // BCK-only restore: a bulk/preset restore can install a new
-                // i2s_bck_pin with an unchanged type map, which the mask above
-                // cannot see.  rebuild_i2s_output_clocking() re-invokes
-                // process_type_switches over the I2S slots; its clocking
-                // mismatch detection (master election / external-clock mode /
-                // BCK pin) rebuilds only when something actually differs, so
-                // this is a cheap no-op in the common case (including when the
-                // type switch above already rebuilt everything).
-                rebuild_i2s_output_clocking();
 
                 // Restart SPDIF RX once, after all type-switch / pipeline
                 // work is done.  Skipped if the preset switched the input
@@ -2883,33 +3022,14 @@ int main(void) {
                     }
                 }
 
-                // Check if output types changed (active slot deleted →
-                // factory defaults → all SPDIF).  If so, do a proper
-                // hardware type switch instead of just a pipeline reset.
-                uint8_t change_mask = 0;
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-                    if (output_types[i] != old_types[i])
-                        change_mask |= (1u << i);
-                }
-
-                if (change_mask) {
-                    uint8_t new_types[NUM_SPDIF_INSTANCES];
-                    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
-                    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-                    process_type_switches(change_mask, new_types);
+                // Deleting the active slot applies factory defaults, which can
+                // change output types and pins.  A transition does the restart
+                // itself; the flash bracket's input resume still has to run.
+                if (apply_restored_outputs(old_types)) {
+                    complete_flash_write_resume_inputs();
                 } else {
                     complete_flash_write_operation_full();
                 }
-
-                // BCK-only restore: a bulk/preset restore can install a new
-                // i2s_bck_pin with an unchanged type map, which the mask above
-                // cannot see.  rebuild_i2s_output_clocking() re-invokes
-                // process_type_switches over the I2S slots; its clocking
-                // mismatch detection (master election / external-clock mode /
-                // BCK pin) rebuilds only when something actually differs, so
-                // this is a cheap no-op in the common case (including when the
-                // type switch above already rebuilt everything).
-                rebuild_i2s_output_clocking();
             }
 
             extern volatile bool factory_reset_pending;
@@ -2919,6 +3039,7 @@ int main(void) {
 
                 // Transient generator state: factory reset silences it.
                 siggen_stop_immediate(SIGGEN_STOP_PRESET);
+                rta_restart();
 
                 extern uint8_t output_types[];
 
@@ -2943,15 +3064,14 @@ int main(void) {
                 bool suspended_spdif = false;
                 if (input_source_is_spdif(active_input_source) &&
                     spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                    spdif_input_stop();
+                    spdif_input_suspend();
                     spdif_prefilling = false;
                     suspended_spdif = true;
                 }
 
-                // Same teardown for I2S input.  flash_factory_reset() forces
-                // the input source back to USB, so the restart guard below
-                // naturally skips; the suspension still matters for the
-                // mutation window itself.
+                // Same teardown for I2S input.  flash_factory_reset() queues a
+                // switch to USB, so the restart guard below normally skips;
+                // the suspension still matters for the mutation window itself.
                 bool suspended_i2s = false;
                 if (active_input_source == INPUT_SOURCE_I2S &&
                     i2s_input_get_state() != I2S_INPUT_INACTIVE) {
@@ -2973,6 +3093,7 @@ int main(void) {
                 int32_t delay_lines[NUM_DELAY_CHANNELS][MAX_DELAY_SAMPLES];
 #endif
                 memset(delay_lines, 0, sizeof(delay_lines));
+                limiter_reset_all();
 
                 // Transition Core 1 mode to match new output enable state
                 Core1Mode new_mode = derive_core1_mode();
@@ -2984,31 +3105,9 @@ int main(void) {
                     __sev();
                 }
 
-                // Check if output types changed (factory defaults = all SPDIF)
-                uint8_t change_mask = 0;
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-                    if (output_types[i] != old_types[i])
-                        change_mask |= (1u << i);
-                }
-
-                if (change_mask) {
-                    uint8_t new_types[NUM_SPDIF_INSTANCES];
-                    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
-                    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-                    process_type_switches(change_mask, new_types);
-                } else {
+                if (!apply_restored_outputs(old_types)) {
                     complete_pipeline_reset();
                 }
-
-                // BCK-only restore: a bulk/preset restore can install a new
-                // i2s_bck_pin with an unchanged type map, which the mask above
-                // cannot see.  rebuild_i2s_output_clocking() re-invokes
-                // process_type_switches over the I2S slots; its clocking
-                // mismatch detection (master election / external-clock mode /
-                // BCK pin) rebuilds only when something actually differs, so
-                // this is a cheap no-op in the common case (including when the
-                // type switch above already rebuilt everything).
-                rebuild_i2s_output_clocking();
 
                 // Restart SPDIF RX if we suspended it above (skip if an input-
                 // source change is pending — that handler manages RX).
@@ -3018,8 +3117,8 @@ int main(void) {
                     spdif_input_start();
                 }
 
-                // I2S input mirror (normally skipped: factory reset forces
-                // the input source to USB).  Defensive parity with the preset/
+                // I2S input mirror (normally skipped: factory reset queues a
+                // switch to USB).  Defensive parity with the preset/
                 // bulk mirrors: if this ever runs, consume any restore-raised
                 // I2S restart flags so the deferred handler doesn't re-restart.
                 if (suspended_i2s &&
@@ -3109,7 +3208,7 @@ int main(void) {
             bool suspended_spdif = false;
             if (input_source_is_spdif(active_input_source) &&
                 spdif_input_get_state() != SPDIF_INPUT_INACTIVE) {
-                spdif_input_stop();
+                spdif_input_suspend();
                 spdif_prefilling = false;
                 suspended_spdif = true;
             }
@@ -3137,17 +3236,6 @@ int main(void) {
                 dsp_recalculate_all_filters(rate);
                 dsp_update_delay_samples(rate);
 
-                // Sync MCK library state with the freshly-applied bulk
-                // globals — same rationale and three-transition coverage
-                // as the preset_load_pending block above.
-                {
-                    extern uint8_t  i2s_mck_pin;
-                    extern bool     i2s_mck_enabled;
-                    extern uint16_t i2s_mck_multiplier;
-                    audio_i2s_mck_apply_state(i2s_mck_pin, i2s_mck_enabled,
-                                              audio_state.freq, i2s_mck_multiplier);
-                }
-
                 // Transition Core 1 mode to match new output enable state
                 Core1Mode new_mode = derive_core1_mode();
                 if (new_mode != core1_mode) {
@@ -3158,42 +3246,16 @@ int main(void) {
                     __sev();
                 }
 
-                // Build change mask for slots whose type changed
-                uint8_t change_mask = 0;
-                for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) {
-                    if (output_types[i] != old_types[i])
-                        change_mask |= (1u << i);
+                if (!apply_restored_outputs(old_types)) {
+                    if (input_source_is_spdif(active_input_source)) {
+                        // SPDIF input: don't drain/re-enable the output pipeline.
+                        // Same rationale as the preset_load_pending path.
+                        reset_usb_feedback_loop();
+                    } else {
+                        // Resync so the post-mute restart is sample-aligned.
+                        complete_pipeline_reset();
+                    }
                 }
-
-                if (change_mask) {
-                    // bulk_params_apply() already wrote new types to output_types[].
-                    // Restore old types so process_type_switches() sees the
-                    // delta correctly (it compares against output_types[]).
-                    uint8_t new_types[NUM_SPDIF_INSTANCES];
-                    memcpy(new_types, output_types, NUM_SPDIF_INSTANCES);
-                    memcpy(output_types, old_types, NUM_SPDIF_INSTANCES);
-                    process_type_switches(change_mask, new_types);
-                } else if (input_source_is_spdif(active_input_source)) {
-                    // SPDIF input: don't drain/re-enable the output pipeline.
-                    // Same rationale as the preset_load_pending path — draining
-                    // mid-prefill would force outputs to restart against empty
-                    // pools.  Just reset the feedback loop.
-                    reset_usb_feedback_loop();
-                } else {
-                    // No type changes — resync pipelines so the post-mute
-                    // restart is sample-aligned across all slots.
-                    complete_pipeline_reset();
-                }
-
-                // BCK-only restore: a bulk/preset restore can install a new
-                // i2s_bck_pin with an unchanged type map, which the mask above
-                // cannot see.  rebuild_i2s_output_clocking() re-invokes
-                // process_type_switches over the I2S slots; its clocking
-                // mismatch detection (master election / external-clock mode /
-                // BCK pin) rebuilds only when something actually differs, so
-                // this is a cheap no-op in the common case (including when the
-                // type switch above already rebuilt everything).
-                rebuild_i2s_output_clocking();
             }
 
             // Restart SPDIF RX if we suspended it above (outside the err==0
@@ -3286,15 +3348,10 @@ int main(void) {
                     // machinery re-detects and re-arms the external rate.
                     rate_change_pending = false;
                 } else {
-                    // Back to master mode: return to the selected rate.  When
-                    // the rates differ, perform_rate_change restores nominal
-                    // dividers itself; when they match it is skipped, so
-                    // restore the slave servo's divider trim explicitly (see
-                    // restore_nominal_spdif_dividers).
+                    // Back to master mode: return to the selected rate.
+                    // i2s_input_stop() above already parked the soft VCXO.
                     if (i2s_input_rate != audio_state.freq) {
                         perform_rate_change(i2s_input_rate, true);
-                    } else {
-                        restore_nominal_spdif_dividers(audio_state.freq);
                     }
                     if (i2s_mck_enabled && i2s_input_should_be_master()) {
                         audio_i2s_mck_update_frequency(i2s_input_rate,
@@ -3345,13 +3402,10 @@ int main(void) {
                     // I2S clock-mode handler's clear).
                     rate_change_pending = false;
                 } else {
-                    // Back to master: return to the selected device rate and
-                    // clear the slave servo's divider trim (see the I2S
-                    // handler's identical branch for the rationale).
+                    // Back to master: return to the selected device rate.
+                    // adat_input_stop() above already parked the soft VCXO.
                     if (i2s_input_rate != audio_state.freq) {
                         perform_rate_change(i2s_input_rate, true);
-                    } else {
-                        restore_nominal_spdif_dividers(audio_state.freq);
                     }
                 }
                 adat_input_start();
@@ -3365,6 +3419,11 @@ int main(void) {
 #endif
             }
         }
+
+        // Enforce receiver exclusivity once per iteration.  Legitimate
+        // stop/start pairs live inside a single iteration, so anything still
+        // running here against a different active source is a leak.
+        stop_foreign_input_receivers(active_input_source);
 
         // Handle deferred input source switch
         if (input_source_change_pending) {
@@ -3390,6 +3449,11 @@ int main(void) {
                 // the source teardown.  Gate held the DAC hardware mute;
                 // idempotent re-assert (hold not re-armed).
                 prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
+
+                // Stop every receiver the new source does not own, by actual
+                // running state rather than by old_source.  The per-branch stops
+                // below are then no-ops; they still own rate / MCK / divider work.
+                stop_foreign_input_receivers(new_source);
 
                 // Stop old source hardware.  A SPDIF-to-SPDIF input switch
                 // takes this stop branch and the is-spdif start branch below:
@@ -3440,16 +3504,6 @@ int main(void) {
                 } else if (old_source == INPUT_SOURCE_I2S) {
                     i2s_input_stop();
 
-                    // Slave-mode clock servo may have trimmed the SPDIF TX
-                    // dividers to the departed external master's rate; the
-                    // conditional perform_rate_change below skips equal-rate
-                    // switches, so restore nominal explicitly (see
-                    // restore_nominal_spdif_dividers; ADAT resyncs to nominal
-                    // in the reset below and would drift against trimmed
-                    // slots).  No-op cost in master mode, and harmless before
-                    // a SPDIF target (its servo re-trims after lock).
-                    restore_nominal_spdif_dividers(audio_state.freq);
-
                     // USB endpoint rate is retained while another source is
                     // active; apply it now without letting USB retune I2S live.
                     if (new_source == INPUT_SOURCE_USB) {
@@ -3474,11 +3528,6 @@ int main(void) {
                 else if (old_source == INPUT_SOURCE_ADAT) {
                     adat_input_stop();
                     adat_prefilling = false;
-
-                    // Slave-mode servo may have trimmed the output dividers to
-                    // the departed external clock; restore nominal (same
-                    // rationale as the I2S branch above).
-                    restore_nominal_spdif_dividers(audio_state.freq);
 
                     // USB endpoint rate is retained while another source is
                     // active; apply it now (mirrors the I2S branch).
@@ -3518,6 +3567,13 @@ int main(void) {
                 }
 
                 active_input_source = new_source;
+                rta_restart();
+
+                // The option in force depends on the source (low latency needs a
+                // stream input); re-derive it before the new source's restart or
+                // prefill, which re-anchors every ring at the result.
+                output_latency_apply(audio_state.freq, new_source);
+                dsp_update_delay_samples((float)audio_state.freq);
 
                 // Drop any pending rate change armed for the OLD source (e.g.
                 // a USB SET_CUR that landed after this iteration's rate-change
@@ -3536,7 +3592,7 @@ int main(void) {
 
                 // Notify the LG Sound Sync module of the source change.
                 // On a switch away from SPDIF it demotes to absent without
-                // touching vol_mul (the audio_set_volume() thaw below
+                // touching vol_mul (audio_thaw_host_volume() below
                 // handles vol_mul on USB transitions); on a switch into
                 // SPDIF it re-arms the streaks for fresh detection.
                 lg_sound_sync_on_input_source_change(active_input_source);
@@ -3557,13 +3613,13 @@ int main(void) {
                 if (input_source_is_spdif(new_source)) {
                     spdif_input_start();
                     // Don't complete_pipeline_reset yet — output stays muted
-                    // until SPDIF lock is acquired (handled in polling block below)
+                    // until SPDIF lock is acquired (input_service_handshakes)
                 } else if (new_source == INPUT_SOURCE_I2S) {
                     // Apply rate + MCK and start the input, but do NOT enable
                     // outputs here.  The mute is already engaged (the
                     // prepare_pipeline_reset above), so the main-loop I2S block
-                    // drains the outputs, prefills the consumer pools to 50%,
-                    // and starts them in sync.  This gives I2S the same startup
+                    // drains the outputs, prefills the rings to the target, and
+                    // starts them in sync.  This gives I2S the same startup
                     // fill margin as USB/SPDIF instead of whatever low level the
                     // transient leaves.
                     i2s_input_bringup_prefill();
@@ -3589,13 +3645,7 @@ int main(void) {
                     usb_audio_flush_ring();
                     complete_pipeline_reset();
 
-                    // Thaw the cached host volume.  audio_set_volume() bails
-                    // when source != USB, so any host SET_CUR Volume requests
-                    // received during SPDIF mode were recorded into
-                    // audio_state.volume but never applied to vol_mul or the
-                    // loudness coefficient pointer.  Re-applying here brings
-                    // the live gain path in line with what Windows last sent.
-                    audio_set_volume(audio_state.volume);
+                    audio_thaw_host_volume();
 
                     // Close the switch-window race: a host SET_CUR that
                     // landed after the old-source branch read the retained
@@ -3645,10 +3695,10 @@ int main(void) {
                 // producer is gone and prepare_pipeline_reset()'s settle has
                 // nothing left to fade with, so the swap would cut live audio.
                 pipeline_settle_to_silence();
-                spdif_input_stop();
+                spdif_input_suspend();
                 spdif_prefilling = false;
                 // Restart on the new pin; outputs stay muted until lock
-                // is acquired (handled by the SPDIF polling block above).
+                // is acquired (input_service_handshakes).
                 prepare_pipeline_reset(PRESET_MUTE_SAMPLES);
                 spdif_input_start();
             }
@@ -3676,8 +3726,8 @@ int main(void) {
         // Handle deferred I2S RX restarts: data-pin hot-swap and full
         // restart after a BCK pin change in the input-master role.  Gated on
         // pipeline_reset_ready() like every other reset handler.  Outputs are
-        // left muted after the restart; the main-loop I2S block above prefills
-        // the consumer pools to 50% and enables them in sync, so no explicit
+        // left muted after the restart; input_service_handshakes() prefills
+        // the rings to the target and enables them in sync, so no explicit
         // complete_pipeline_reset() is needed here.
         if ((i2s_rx_pin_change_pending || i2s_input_restart_pending) &&
             pipeline_reset_ready()) {
@@ -3690,6 +3740,13 @@ int main(void) {
                 i2s_input_start(i2s_input_should_be_master());
             }
         }
+
+        LOOP_PROF(LP_DELIVERY_END);
+        deliver_stream_input();
+
+        // Bench diagnostics: once-per-second CLKDIAG console dump (internally
+        // throttled).  No-op when DSPI_CLOCK_DIAG is 0.
+        clock_diag_poll();
 
         // LED heartbeat - toggle every ~1000 iterations
         static uint32_t loop_counter = 0;
