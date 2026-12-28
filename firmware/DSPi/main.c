@@ -2231,7 +2231,12 @@ void core0_init() {
     set_sys_clock_pll(1536000000, 5, 1);
 #endif
 
-#if !DSPI_RADIO
+#if DSPI_MAINBOARD
+    // GPIO 23 is a header pin here. PIO0 (outputs) and PIO1 (ADAT) reach GPIO 16 to 47;
+    // PIO2 (inputs) sets its own base at each start.
+    pio_set_gpio_base(pio0, 16);
+    pio_set_gpio_base(pio1, 16);
+#elif !DSPI_RADIO
     gpio_init(23); gpio_set_dir(23, GPIO_OUT); gpio_put(23, 1);
 #else
     if (!wireless_present()) { gpio_init(23); gpio_set_dir(23, GPIO_OUT); gpio_put(23, 1); }

@@ -223,6 +223,12 @@ if (DSPI_WIRECAP)
     target_link_options(DSPi PRIVATE "LINKER:--wrap=gpio_set_function" "LINKER:--wrap=gpio_init")
 endif()
 
+if (PICO_BOARD STREQUAL "dspi_mainboard")
+    target_sources(DSPi PRIVATE boards/dspi_mainboard/platform_pins.c)
+    target_include_directories(DSPi PRIVATE boards/dspi_mainboard ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(DSPi PRIVATE DSPI_PLATFORM_PINS=1)
+endif()
+
 # DSPI_RADIO: Pico W / Pico 2 W variant with the from-scratch CYW43439 driver (radio/).
 # The blobs are extracted from DSPI_RADIO_FW_DIR into the build dir and checked against
 # pinned hashes; nothing blob-derived is in the repo. The CLM is the 1YN one ("Wi-Fi country").

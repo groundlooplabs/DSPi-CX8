@@ -138,13 +138,15 @@ static void dac_mute_check(void *rec) {
 
 // The control interfaces' pins are judged when they come up.
 static void uart_defaults(void *rec) {
-    *(UartCtrlConfig *)rec = (UartCtrlConfig){.tx_pin = UART_CTRL_DEFAULT_TX_PIN,
+    *(UartCtrlConfig *)rec = (UartCtrlConfig){.enabled = UART_CTRL_DEFAULT_ENABLED,
+                                              .tx_pin = UART_CTRL_DEFAULT_TX_PIN,
                                               .rx_pin = UART_CTRL_DEFAULT_RX_PIN,
+                                              .notify_enable = UART_CTRL_DEFAULT_NOTIFY,
                                               .baud = UART_CTRL_DEFAULT_BAUD};
 }
 static void uart_check(void *rec) {
     UartCtrlConfig *u = rec;
-    if (u->enabled > 1 || u->tx_pin > 29 || u->rx_pin > 29 ||
+    if (u->enabled > 1 || u->tx_pin >= NUM_BANK0_GPIOS || u->rx_pin >= NUM_BANK0_GPIOS ||
         u->baud < UART_CTRL_BAUD_MIN || u->baud > UART_CTRL_BAUD_MAX) uart_defaults(rec);
     if (u->notify_enable > 1) u->notify_enable = 0;
 }
@@ -155,7 +157,7 @@ static void i2c_defaults(void *rec) {
 }
 static void i2c_check(void *rec) {
     const I2cCtrlConfig *i = rec;
-    if (i->enabled > 1 || i->sda_pin > 29 || i->scl_pin > 29 ||
+    if (i->enabled > 1 || i->sda_pin >= NUM_BANK0_GPIOS || i->scl_pin >= NUM_BANK0_GPIOS ||
         i->address < I2C_CTRL_ADDRESS_MIN || i->address > I2C_CTRL_ADDRESS_MAX) i2c_defaults(rec);
 }
 

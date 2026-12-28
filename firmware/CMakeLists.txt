@@ -30,6 +30,9 @@ if (NOT DEFINED PICO_BOARD AND NOT DEFINED ENV{PICO_BOARD})
     endif()
 endif()
 
+# Boards kept in this repo (dspi_mainboard)
+list(APPEND PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/DSPi/boards)
+
 # Pull in PICO SDK (must be before project)
 include(pico_sdk_import.cmake)
 

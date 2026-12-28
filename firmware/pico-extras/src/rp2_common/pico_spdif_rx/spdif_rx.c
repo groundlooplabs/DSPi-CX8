@@ -433,6 +433,10 @@ static void _spdif_rx_capture_start()
 
     // === PIO configuration ===
     pio_sm_claim(spdif_rx_pio, gcfg.pio_sm);
+#if PICO_PIO_USE_GPIO_BASE
+    // I2S input leaves the block at base 16; no program is loaded here yet.
+    if (pio_set_gpio_base(spdif_rx_pio, gcfg.data_pin >= 32 ? 16 : 0) != PICO_OK) panic("S/PDIF RX: PIO not empty");
+#endif
     current_pg = &program_sets[SPDIF_RX_PIO_CAPTURE];
     current_pg->offset = pio_add_program(spdif_rx_pio, current_pg->program);
     spdif_rx_capture_program_init(

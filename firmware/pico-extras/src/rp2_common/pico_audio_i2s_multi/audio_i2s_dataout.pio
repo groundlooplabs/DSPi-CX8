@@ -80,7 +80,7 @@ static inline void audio_i2s_dataout_program_init(PIO pio, uint sm, uint offset,
     pio_sm_set_consecutive_pindirs(pio, sm, data_pin, 1, true);
 
     // Drive data pin low initially
-    pio_sm_set_pins_with_mask(pio, sm, 0, 1u << data_pin);
+    pio_sm_set_pins_with_mask64(pio, sm, 0, 1ull << data_pin);
 
     // Jump to entry point (matches master's start position)
     pio_sm_exec(pio, sm, pio_encode_jmp(offset + audio_i2s_dataout_offset_entry_point));

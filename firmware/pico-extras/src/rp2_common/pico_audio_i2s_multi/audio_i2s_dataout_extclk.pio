@@ -72,7 +72,7 @@ static inline void audio_i2s_dataout_extclk_program_init(PIO pio, uint sm, uint 
 
     // Data pin output; BCK/LRCLK pindirs untouched (they are inputs)
     pio_sm_set_consecutive_pindirs(pio, sm, data_pin, 1, true);
-    pio_sm_set_pins_with_mask(pio, sm, 0, 1u << data_pin);
+    pio_sm_set_pins_with_mask64(pio, sm, 0, 1ull << data_pin);
 
     pio_sm_exec(pio, sm, pio_encode_jmp(offset + audio_i2s_dataout_extclk_offset_entry_point));
 }

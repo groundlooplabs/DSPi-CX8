@@ -141,6 +141,9 @@ void pin_config_defaults(PinConfig *cfg) {
     memcpy(cfg->output_pins, default_output_pins, NUM_PIN_OUTPUTS);
     for (uint8_t i = 0; i < NUM_PIN_OUTPUTS; i++) cfg->output_pins_r[i] = DEFAULT_OUTPUT_PIN_R(i);
     cfg->outputs.count = NUM_SPDIF_INSTANCES;   // types all 0 (S/PDIF) from memset
+#ifdef DSPI_DEFAULT_OUTPUT_TYPE
+    for (uint8_t i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->outputs.types[i] = DSPI_DEFAULT_OUTPUT_TYPE;
+#endif
     cfg->outputs.on = 1;
     cfg->input_source = INPUT_SOURCE_USB;
     cfg->bck_pin[0] = PICO_I2S_BCK_PIN;

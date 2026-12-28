@@ -433,6 +433,10 @@ void i2s_input_start(bool clock_master) {
         pio_gpio_init(i2s_rx_pio, pr->data_pin);
     }
 
+#if PICO_PIO_USE_GPIO_BASE
+    // S/PDIF input leaves the block at base 0; no program is loaded here yet.
+    if (pio_set_gpio_base(i2s_rx_pio, 16) != PICO_OK) panic("I2S RX: PIO not empty");
+#endif
     if (clock_master) {
         // We own BCK/LRCLK: route them to this PIO block and enable their input
         // buffers so pairs 1.. (slave program) can read the pads pair 0 drives.

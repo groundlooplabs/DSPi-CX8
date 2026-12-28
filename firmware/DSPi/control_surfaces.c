@@ -97,8 +97,13 @@
 
 // ADC-capable pot pins: GPIO 26..28 = ADC channels 0..2 on both platforms.
 // GPIO 29 is the board's VSYS/3 monitor on Pico and Pico 2, so it is excluded.
+#if PICO_RP2350 && !PICO_RP2350A
+#define CS_ADC_PIN_FIRST      40   // RP2350B: ADC 0 to 7 on GPIO 40 to 47
+#define CS_ADC_PIN_LAST       47
+#else
 #define CS_ADC_PIN_FIRST      26
 #define CS_ADC_PIN_LAST       28
+#endif
 
 // Deferred SET handoff (vendor/vc_page_cs.c writes, main.c consumes)
 volatile bool    cs_set_binding_pending = false;

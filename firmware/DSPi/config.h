@@ -151,7 +151,14 @@ typedef struct __attribute__((packed)) {
 #define UART_CTRL_DEFAULT_TX_PIN    16
 #define UART_CTRL_DEFAULT_RX_PIN    17
 #endif
+// A board with a DSPi Link bridge wired in turns the interface on for good.
+#ifndef UART_CTRL_DEFAULT_BAUD
 #define UART_CTRL_DEFAULT_BAUD      115200u
+#endif
+#ifndef UART_CTRL_DEFAULT_ENABLED
+#define UART_CTRL_DEFAULT_ENABLED   0
+#define UART_CTRL_DEFAULT_NOTIFY    0
+#endif
 #define UART_CTRL_BAUD_MIN          9600u
 #define UART_CTRL_BAUD_MAX          1000000u
 #ifndef DSPI_PLATFORM_PINS

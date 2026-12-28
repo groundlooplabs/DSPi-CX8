@@ -52,7 +52,9 @@ void wiring_defaults(void *rec) {
     cfg->output_pins[2] = PICO_SPDIF_PIN_3;
     cfg->output_pins[3] = PICO_SPDIF_PIN_4;
 #endif
-    // output_types[] all 0 (S/PDIF) from memset
+#ifdef DSPI_DEFAULT_OUTPUT_TYPE
+    for (int i = 0; i < NUM_SPDIF_INSTANCES; i++) cfg->output_types[i] = DSPI_DEFAULT_OUTPUT_TYPE;
+#endif  // else all 0 (S/PDIF) from memset
     cfg->output_block = output_block_encode(1, NUM_SPDIF_INSTANCES);
     cfg->i2s_bck_pin        = PICO_I2S_BCK_PIN;
     cfg->i2s_mck_pin        = PICO_I2S_MCK_PIN;
