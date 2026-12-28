@@ -1,0 +1,64 @@
+# Builds the firmware for DSPi_MainBoard_ESP32 (RP2354B).
+# Every push to mainboard leaves a .uf2 on the run's page. A tag such as
+# mainboard-v1.1.7-beta4 also makes a release with it.
+name: Main board firmware
+
+on:
+  push:
+    branches: [mainboard]
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-mainboard.yml"
+    tags: ["mainboard-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # 24.04 carries the compiler this board's firmware was first built and tested with (GCC 13.2.1).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Get the Pico SDK and its USB stack
+        run: |
+          git submodule update --init --depth 1 firmware/pico-sdk
+          git -C firmware/pico-sdk submodule update --init --depth 1 lib/tinyusb
+      - name: Install the compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+      - name: Build
+        run: |
+          cmake -S firmware -B build -DPICO_PLATFORM=rp2350-arm-s -DPICO_BOARD=dspi_mainboard -DDSPI_RADIO=OFF
+          cmake --build build -j"$(nproc)"
+          arm-none-eabi-size build/DSPi/DSPi.elf
+      - name: Name the file
+        run: |
+          version="${GITHUB_SHA::7}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#mainboard-}"; fi
+          mkdir out && cp build/DSPi/DSPi.uf2 "out/DSPi-mainboard-rp2354b-$version.uf2"
+          sha256sum out/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: firmware
+          path: out/*.uf2
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Create the release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: firmware
+          path: out
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.uf2 --repo "$GITHUB_REPOSITORY" --verify-tag --title "Main board firmware ${GITHUB_REF_NAME#mainboard-v}" --notes "For DSPi_MainBoard_ESP32 (RP2354B) only."
